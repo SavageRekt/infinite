@@ -201,7 +201,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             Ok(n) if (1..=15).contains(&n) => Some(f64::from(n)),
             _ => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         },
-        Target::MipLodBias => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::MipLodBias | Target::VehicleCamera => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -232,6 +232,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::DlssPreset => larp_gpu::dlss::ask_preset(value.unwrap_or(0.0) as u32),
         Target::MipLodBias => larp_gpu::dlss::ask_mip_bias(value.is_none_or(|v| v != 0.0)),
+        Target::VehicleCamera => crate::vehicle::set_auto_center_mode(crate::vehicle::AutoCenterMode::from_u8(value.map_or(1, |v| v as u8))),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -246,7 +247,7 @@ fn ours_status(target: Target) -> String {
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::DlssPreset | Target::MipLodBias => String::new(),
+        Target::DlssPreset | Target::MipLodBias | Target::VehicleCamera => String::new(),
         Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -399,7 +400,7 @@ pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -555,7 +556,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DlssPreset
-            | Target::MipLodBias => None,
+            | Target::MipLodBias
+            | Target::VehicleCamera => None,
         }
     }
 }
@@ -583,7 +585,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DlssPreset
-            | Target::MipLodBias => {}
+            | Target::MipLodBias
+            | Target::VehicleCamera => {}
         }
     }
 }
@@ -606,7 +609,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, o.written(), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -641,6 +644,31 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// Raises settings that have a known safe minimum floor.
+/// Ray-traced sun shadows run at Medium (1.0) at least to prevent 16x16 tile staircases at Low.
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    written
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor;
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
     }
 }
 
@@ -700,6 +728,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ if std::env::var("LARP_LEGACY_UI").as_deref() == Ok("0") => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

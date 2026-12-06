@@ -53,6 +53,8 @@ pub enum Target {
     /// Automatic negative Mip LOD bias when upscaling (`larp_gpu::dlss::ask_mip_bias`):
     /// 1 auto (default), 0 off.
     MipLodBias,
+    /// Vehicle camera auto-center mode (`larp_hle::vehicle`): 0 on, 1 auto, 2 off.
+    VehicleCamera,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -75,6 +77,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::DlssPreset => Some("M"),
             Target::MipLodBias => Some("auto"),
+            Target::VehicleCamera => Some("auto"),
         }
     }
 
@@ -91,7 +94,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::DlssPreset
-            | Target::MipLodBias => false,
+            | Target::MipLodBias
+            | Target::VehicleCamera => false,
         }
     }
 }
@@ -196,6 +200,8 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Medium and up only: ray-traced sun shadows at Low produce 16x16 tile staircases.
+const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -237,7 +243,14 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3440x1440", size(3440, 1440)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -469,6 +482,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    Setting {
+        key: "vehicle_camera",
+        page: Page::Picture,
+        label: "Driving camera",
+        about: "Vehicle camera auto-centering: on (stock), auto (holds free for 1.5s after mouse look), or off (manual).",
+        target: Target::VehicleCamera,
+        choices: &[c("on", 0.0), c("auto", 1.0), c("off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -516,7 +539,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),

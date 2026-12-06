@@ -66,6 +66,12 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
+            if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                tracing::info!(
+                    "buffer views by byte offset: off (LARP_BYTE_VIEWS=0), every buffer view is made by element"
+                );
+                return None;
+            }
             // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`: BOOL ShaderExecutionReorderingActuallyReorders,
             // BOOL CreateByteOffsetViewsSupported, UINT Max1DDispatchSize, UINT Max1DDispatchMeshSize.
             let mut options = [0i32; 4];
@@ -114,6 +120,20 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if past_by_element(view.FirstElement, view.NumElements, element) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past the buffer's first 4 GiB: not made (the runtime would remove the device; this card has no byte-offset views), its slot is left as it was"
+                );
+            });
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -148,5 +168,27 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+/// Whether a view by element (`count` elements of `element` bytes from element `first`) ends
+/// past the last byte Microsoft's runtime was measured to take. `element` 0: not known.
+fn past_by_element(first: u64, count: u32, element: u64) -> bool {
+    const LAST_TAKEN_END: u64 = 0xFFFF_FFC0;
+    first.saturating_add(u64::from(count)).saturating_mul(element) > LAST_TAKEN_END
+}
+
+#[cfg(test)]
+mod tests {
+    use super::past_by_element;
+
+    #[test]
+    fn views_past_4_gib_by_element() {
+        assert!(!past_by_element(0, 0x3FFF_FFF0, 4));
+        assert!(past_by_element(0, 0x3FFF_FFFC, 4));
+        assert!(past_by_element(0x4000_0000, 1, 4));
+        assert!(!past_by_element(1 << 20, 256, 16));
+        assert!(!past_by_element(5, 7, 0));
+        assert!(past_by_element(u64::MAX, u32::MAX, 4));
     }
 }

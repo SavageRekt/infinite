@@ -2262,8 +2262,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, copies.gpu);
-                l.list.SetComputeRootUnorderedAccessView(2, copies.gpu);
+                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -3625,7 +3624,7 @@ const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
-const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
@@ -3787,7 +3786,7 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
-RWStructuredBuffer<uint> misses : register(u1);
+RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
@@ -3823,7 +3822,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            InterlockedAdd(misses[0], 1u, was);
+            misses.InterlockedAdd(0, 1u, was);
         }
     }
     outb.Store4(64u * i, d0);
@@ -3918,12 +3917,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-ByteAddressBuffer src_pool : register(t0);
 RWByteAddressBuffer pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, src_pool.Load4(source + 16u * q));
+        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
     }
 }
 ";

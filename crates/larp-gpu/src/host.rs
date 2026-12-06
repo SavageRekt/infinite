@@ -12103,6 +12103,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::drivercache::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -12370,10 +12371,12 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let centred = over.iter().any(|plane| crate::planes::centred([plane.2, plane.3], [own.0, own.1]));
+        let (width, height) =
+            if centred { own } else { over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))) };
         // The first plane is copied where it has the picture's size, and
-        // drawn stretched where it has not.
-        let whole = own == (width, height);
+        // drawn stretched where it has not (or under a centred plane).
+        let whole = own == (width, height) && !centred;
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12492,10 +12495,11 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false, None);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    let under = centred.then_some((texture, format));
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, under);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -13278,6 +13282,19 @@ extern "system" fn window_proc(
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        const VK_F2: usize = 0x71;
+        if message == WM_KEYDOWN && wparam == VK_F2 {
+            if lparam & (1 << 30) == 0 {
+                toggle_free_cursor();
+            }
+            return true;
+        }
+        if message == WM_SETCURSOR && FREE_CURSOR.load(Ordering::Acquire) {
+            show_arrow();
+            return true;
+        }
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
@@ -13297,6 +13314,39 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         switch_borderless(HWND(hwnd));
     }
     true
+}
+
+static FREE_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// F2 has freed the mouse pointer: the title is to get nothing from the mouse.
+pub fn cursor_free() -> bool {
+    FREE_CURSOR.load(Ordering::Acquire)
+}
+
+fn show_arrow() {
+    unsafe {
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
+}
+
+fn toggle_free_cursor() {
+    let free = !FREE_CURSOR.fetch_xor(true, Ordering::AcqRel);
+    unsafe {
+        if free {
+            let _ = ClipCursor(None);
+            for _ in 0..16 {
+                if ShowCursor(true) >= 0 {
+                    break;
+                }
+            }
+            show_arrow();
+        } else {
+            SetCursor(None);
+        }
+    }
+    tracing::info!(free, "mouse pointer: F2");
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

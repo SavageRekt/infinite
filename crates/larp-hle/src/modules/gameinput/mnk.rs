@@ -162,7 +162,7 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
-    if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+    if enabled() && !MENU_OPEN.load(Relaxed) && !larp_gpu::cursor_free() && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
     }
 }
@@ -426,9 +426,15 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     if m.window != hwnd as usize {
         *m = Mouse { window: hwnd as usize, ..Default::default() };
     }
+    let free = larp_gpu::cursor_free();
+    if free {
+        crate::mouselook::set_captured(hwnd, false);
+        *m = Mouse { window: hwnd as usize, ..Default::default() };
+        *wheel() = Wheel::default();
+    }
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
-    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
+    let native = !free && crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
     crate::mouselook::set_captured(hwnd, native);
     let native = native && !crate::mouselook::radial_wheel_active();
     let now = Instant::now();
