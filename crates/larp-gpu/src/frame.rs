@@ -118,6 +118,20 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+fn precise_sleep(d: Duration) {
+    if d.is_zero() {
+        return;
+    }
+    let target = Instant::now() + d;
+    let coarse_margin = Duration::from_micros(1500);
+    if d > coarse_margin {
+        std::thread::sleep(d - coarse_margin);
+    }
+    while Instant::now() < target {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -135,8 +149,9 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    // A poll: its time is up well before the clock's next tick (allow 1ms
+    // quantization tolerance so timeout_ms=16 under 16.667ms is a real wait).
+    let _timed = crate::framewaits::call(if limit + Duration::from_millis(1) < clock_interval() {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -154,10 +169,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        precise_sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        precise_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };

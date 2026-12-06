@@ -2786,7 +2786,7 @@ fn inflight_fetch() -> bool {
 /// The bytes of the PC's memory pieces fetched inside flights go to
 /// ([`inflight_fetch`]): 64 MiB, 1,024 slots ([`inflight_slots`]). A
 /// flight whose flagged pieces find no free slot lands the old way.
-const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
+const INFLIGHT_FETCH_BYTES: u64 = 128 << 20;
 
 /// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
 /// to 16 bytes at both ends (one more 16-byte step where the copy does not
@@ -3473,7 +3473,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 768;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -4114,7 +4114,7 @@ impl ReadSettle {
 /// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
-const SWEEP_SETTLE_MS: u64 = 5000;
+const SWEEP_SETTLE_MS: u64 = 180_000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -11761,7 +11761,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12434,6 +12434,12 @@ impl Host {
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            // Wait on the swapchain latency object before acquiring the next
+            // back buffer and recording/submitting copies onto it, preventing
+            // back-buffer contention and 2-buffer flicker/stalls on Windows.
+            if let Some(waitable) = p.waitable {
+                WaitForSingleObject(waitable, 100);
+            }
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -12539,12 +12545,6 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                if let Some(waitable) = p.waitable {
-                    // SAFETY: a live waitable handle from GetFrameLatencyWaitableObject;
-                    // caps queued frames to 1 so Wine/VKD3D-Proton and DXGI don't
-                    // buffer 3 frames deep.
-                    WaitForSingleObject(waitable, 100);
-                }
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
                 if flown != 0 {
@@ -12622,8 +12622,8 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             let waitable = if !crate::streamline::active() {
-                if let Err(e) = swap_chain.SetMaximumFrameLatency(1) {
-                    tracing::warn!(error = ?e, "swap chain: SetMaximumFrameLatency(1) failed");
+                if let Err(e) = swap_chain.SetMaximumFrameLatency(2) {
+                    tracing::warn!(error = ?e, "swap chain: SetMaximumFrameLatency(2) failed");
                 }
                 let h = swap_chain.GetFrameLatencyWaitableObject();
                 (!h.is_invalid()).then_some(h)

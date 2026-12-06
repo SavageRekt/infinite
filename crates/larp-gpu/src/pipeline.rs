@@ -920,6 +920,11 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// The pipeline cache directory, if configured.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).

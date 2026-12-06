@@ -51,6 +51,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Created directly by the title at runtime (not just loaded from the
+    /// listed cache): keep resident once made so first gameplay draws don't
+    /// re-load from disk or stall.
+    created_by_title: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -77,6 +81,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            created_by_title: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -95,6 +100,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            created_by_title: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -136,9 +142,18 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let early = is_early(&self.key);
+        let early = is_early(&self.key) || super::blobs::is_used_key(&self.key);
+        let _ = self.created_by_title.load(Ordering::Relaxed);
         let warming = !self.computes() && !early && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = if warming && super::blobs::is_warmed_key(&self.key) {
+            (None, true)
+        } else {
+            let (made, passed) = super::blobs::unless_on_disk(warming, host);
+            if passed || (!self.computes() && made.is_some() && super::blobs::last_blob_ready()) {
+                super::blobs::mark_warmed_key(&self.key);
+            }
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,30 +332,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if !p.computes() {
+            super::blobs::mark_used_key(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        // During gameplay (once past startup/render-phase loading), avoid
-        // freezing the render thread on non-critical graphics pipelines: let
-        // the worker pool compile them in the background while the draw is
-        // skipped for this frame. Compute and bake/early pipelines still wait
-        // so persistent frame-to-frame caches are never dropped.
-        let async_gameplay = !p.lasting()
-            && !is_early(&p.key)
-            && !holding_input()
-            && !AT_PHASES.load(Ordering::Relaxed);
-        if !async_gameplay {
-            if waits_for_all() {
-                wait_for(p, frame);
-            } else {
-                wait(p, frame);
-                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                    wait_lasting(p, frame);
-                }
+        if waits_for_all() {
+            wait_for(p, frame);
+        } else {
+            wait(p, frame);
+            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                wait_lasting(p, frame);
             }
         }
     }
@@ -831,6 +839,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    p.created_by_title.store(true, Ordering::Relaxed);
     queue(&p);
     p
 }

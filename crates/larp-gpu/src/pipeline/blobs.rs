@@ -38,7 +38,8 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -315,9 +316,165 @@ thread_local! {
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     WARMING.set((warming, false));
+    LAST_BLOB_READY.set(false);
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+std::thread_local! {
+    /// Set by [`pipeline`] when the host pipeline created on this thread has
+    /// a valid cached blob on disk or queued to be written.
+    static LAST_BLOB_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the most recent [`unless_on_disk`] call had a cached blob ready
+/// on disk or queued for every pipeline it built.
+pub(crate) fn last_blob_ready() -> bool {
+    LAST_BLOB_READY.get()
+}
+
+/// Persisted set of `Pending::key` values known to have cached blobs under
+/// the current `entries()` directory, loaded once for lock-free lookups.
+static WARMED_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+/// Keys newly confirmed during this run, flushed by the writer thread.
+static WARMED_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn warmed_keys_path() -> Option<PathBuf> {
+    entries().map(|dir| dir.join("warmed-keys.txt"))
+}
+
+fn warmed_keys() -> &'static HashSet<String> {
+    WARMED_KEYS.get_or_init(|| {
+        let mut keys = HashSet::new();
+        let Some(path) = warmed_keys_path() else {
+            return keys;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return keys;
+        };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                keys.insert(trimmed.to_owned());
+            }
+        }
+        keys
+    })
+}
+
+/// Persisted set of `Pending::key` values actually drawn in gameplay, kept
+/// resident in memory on startup so camera movement never stalls on PSO creation.
+static USED_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+static USED_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn used_keys_path() -> Option<PathBuf> {
+    entries().map(|dir| dir.join("used-keys.txt"))
+}
+
+fn used_keys() -> &'static HashSet<String> {
+    USED_KEYS.get_or_init(|| {
+        let mut keys = HashSet::new();
+        let Some(path) = used_keys_path() else {
+            return keys;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return keys;
+        };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                keys.insert(trimmed.to_owned());
+            }
+        }
+        keys
+    })
+}
+
+/// Whether `key` was drawn in a previous run and should be precompiled resident.
+pub(crate) fn is_used_key(key: &str) -> bool {
+    used_keys().contains(key)
+}
+
+/// Records `key` so subsequent runs precompile it resident on startup.
+pub(crate) fn mark_used_key(key: &str) {
+    if used_keys().contains(key) {
+        return;
+    }
+    USED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
+}
+
+fn has_pending_used_keys() -> bool {
+    !USED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+fn flush_used_keys() {
+    let batch: Vec<String> = {
+        let mut pending = USED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pending)
+    };
+    let Some(path) = used_keys_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        let mut seen = HashSet::with_capacity(batch.len());
+        for key in batch {
+            if seen.insert(key.clone()) {
+                let _ = writeln!(writer, "{key}");
+            }
+        }
+        let _ = writer.flush();
+    }
+}
+
+/// Whether `key` is already in this host's `warmed-keys.txt` index.
+pub(crate) fn is_warmed_key(key: &str) -> bool {
+    warmed_keys().contains(key)
+}
+
+/// Queues `key` to be appended to this host's `warmed-keys.txt` index.
+pub(crate) fn mark_warmed_key(key: &str) {
+    if warmed_keys().contains(key) {
+        return;
+    }
+    WARMED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
+}
+
+fn has_pending_warmed_keys() -> bool {
+    !WARMED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+fn flush_warmed_keys() {
+    let batch: Vec<String> = {
+        let mut pending = WARMED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pending)
+    };
+    let Some(path) = warmed_keys_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        let mut seen = HashSet::with_capacity(batch.len());
+        for key in batch {
+            if seen.insert(key.clone()) {
+                let _ = writeln!(writer, "{key}");
+            }
+        }
+        let _ = writer.flush();
+    }
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -486,6 +643,7 @@ pub(crate) fn pipeline(
                             began.elapsed().as_secs_f64() * 1e3
                         )
                     });
+                    LAST_BLOB_READY.set(true);
                     return Ok(pso);
                 }
                 Err(e) => {
@@ -544,7 +702,10 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            queue(name, blob, replace);
+            LAST_BLOB_READY.set(true);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -607,6 +768,8 @@ fn send(job: Job) -> bool {
                     }
                     Job::Created => {
                         save_created();
+                        flush_warmed_keys();
+                        flush_used_keys();
                         say("a save of the list");
                     }
                 }
@@ -673,7 +836,11 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting()
+        && WRITTEN.load(Relaxed) == written
+        && !has_pending_warmed_keys()
+        && !has_pending_used_keys()
+    {
         return;
     }
     LAST.store(now, Relaxed);
@@ -684,10 +851,15 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    if has_pending_warmed_keys() || has_pending_used_keys() {
+        send(Job::Created);
+    }
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    flush_warmed_keys();
+    flush_used_keys();
     say("the end");
 }
 

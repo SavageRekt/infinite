@@ -17,7 +17,9 @@
     //   counts over the tile's lanes, and through LDS (0x79f0, 0x7ad8).
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
-    (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // Disabled Rule::WaveWide for 0x0a5ecfee6b79e13b: under Wave32 (e.g. RTX 4090) it emitted
+    // 194 barriers inside nested tile/light loops (44-83 ms/frame GPU bottleneck vs 0.44 ms).
+    // (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,

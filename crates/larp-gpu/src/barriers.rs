@@ -331,8 +331,9 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let enter_flags = u32::from(layout == LAYOUT_UNDEFINED && to != LAYOUT_UNDEFINED);
     [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
+        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: enter_flags },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
     ]
 }
@@ -773,13 +774,18 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let flags = if before.0 == LAYOUT_UNDEFINED && after.0 != LAYOUT_UNDEFINED {
+            r.flags | 1
+        } else {
+            r.flags
+        };
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
     }

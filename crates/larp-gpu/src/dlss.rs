@@ -701,10 +701,18 @@ pub fn prepare() -> Result<String, String> {
         internal: std::ptr::null_mut(),
         log: log.then_some(ngx_log as LogCallback),
         log_level: u32::from(log),
-        other_sinks_off: false,
+        other_sinks_off: !log,
     }));
-    // NGX writes its own files (logs) under this folder.
-    let data = wide(&std::env::temp_dir().to_string_lossy());
+    // NGX writes its own files inside the launcher's cache folder instead of
+    // leaking into the system temp directory.
+    let ngx_dir = std::env::var_os("LARP_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::pipeline::cache_dir().and_then(|d| d.parent()).map(std::path::Path::to_path_buf))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ngx");
+    let _ = std::fs::create_dir_all(&ngx_dir);
+    let data = wide(&ngx_dir.to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
     const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
     // SAFETY: the export, with terminated strings, the live host device and
@@ -1339,29 +1347,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        // Transition any DLSS input/output whose FfxApiResourceState is not
-        // yet readable/writable by compute (mirrors `fsr::dispatch`).
-        let slots = [
-            (color, read::<u32>(desc, 0x18 + 0x28), crate::ffx::STATE_COMPUTE_READ),
-            (depth, read::<u32>(desc, 0x48 + 0x28), crate::ffx::STATE_COMPUTE_READ),
-            (vectors, read::<u32>(desc, 0x78 + 0x28), crate::ffx::STATE_COMPUTE_READ),
-            (exposure, read::<u32>(desc, 0xA8 + 0x28), crate::ffx::STATE_COMPUTE_READ),
-            (out, read::<u32>(desc, 0x138 + 0x28), crate::ffx::STATE_UNORDERED_ACCESS),
-        ];
-        let moved: Vec<(This, u32, u32)> = slots
-            .into_iter()
-            .filter(|&(r, _, _)| !r.is_null() && crate::resource::host_side(r).is_some())
-            .filter(|&(_, st, needs)| st & needs == 0)
-            .map(|(r, st, needs)| (r, crate::fsr::legacy_state(st), crate::fsr::legacy_state(needs)))
-            .collect();
-        for &(r, from, to) in &moved {
-            crate::barriers::title_transition(list, r as usize, u32::MAX, from, to);
-        }
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out_raw)) = found else {
-            for &(r, from, to) in &moved {
-                crate::barriers::title_transition(list, r as usize, u32::MAX, to, from);
-            }
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1422,9 +1409,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
             }
-            for &(r, from, to) in &moved {
-                crate::barriers::title_transition(list, r as usize, u32::MAX, to, from);
-            }
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
@@ -1473,9 +1457,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let _ = std::mem::ManuallyDrop::into_inner(
                 std::mem::ManuallyDrop::into_inner(unsafe { uav.Anonymous.UAV }).pResource,
             );
-        }
-        for &(r, from, to) in &moved {
-            crate::barriers::title_transition(list, r as usize, u32::MAX, to, from);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
