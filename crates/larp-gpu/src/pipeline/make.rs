@@ -165,9 +165,11 @@ impl Pending {
                 !asked
             };
             if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                if IN_WAIT.load(Ordering::Relaxed) != 0 {
+                    let (lock, done) = &DONE;
+                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.notify_all();
+                }
                 return;
             }
             made = host();
@@ -190,7 +192,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
+        if IN_WAIT.load(Ordering::Relaxed) != 0 {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -873,7 +875,7 @@ fn listed() {
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut queued, mut variants, mut without_shader, mut skipped_warmed] = [0u64; 4];
         let mut deferred = Vec::new();
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -888,12 +890,24 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            if is_early(&p.key) {
+            if is_early(&p.key) || super::blobs::is_used_key(&p.key) {
                 queue(&p);
                 queued += 1;
                 if variant {
                     queue(&shared(Pending::quad_of(&p)));
                     variants += 1;
+                }
+            } else if !p.computes() && super::blobs::is_warmed_key(&p.key) {
+                p.warmed.store(true, Ordering::Relaxed);
+                skipped_warmed += 1;
+                if variant {
+                    let q = shared(Pending::quad_of(&p));
+                    if super::blobs::is_warmed_key(&q.key) {
+                        q.warmed.store(true, Ordering::Relaxed);
+                        skipped_warmed += 1;
+                    } else {
+                        deferred.push((q, false));
+                    }
                 }
             } else {
                 deferred.push((p, variant));
@@ -910,6 +924,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            skipped_warmed,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,

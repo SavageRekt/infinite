@@ -1553,6 +1553,10 @@ fn streamline_frame(
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+        static SAID_CAM: AtomicBool = AtomicBool::new(false);
+        if !SAID_CAM.swap(true, Relaxed) {
+            tracing::warn!("DLSS frame generation: camera matrices rejected by View::of (said once)");
+        }
         return off(&mut earlier, &NO_CAMERA);
     };
     if frame == 0 {
@@ -1589,11 +1593,27 @@ fn streamline_frame(
     constants.far = view.far;
     constants.fov = view.fov;
     constants.aspect = view.aspect;
+    let env_u8 = |name: &'static str, slot: &'static std::sync::OnceLock<Option<u8>>| -> Option<u8> {
+        *slot.get_or_init(|| {
+            std::env::var(name).ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => Some(1),
+                "0" | "false" | "off" | "no" => Some(0),
+                _ => None,
+            })
+        })
+    };
+    static SLFG_CAMERA: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    static SLFG_JITTERED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    static SLFG_DILATED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+
     constants.depth_inverted = u8::from(inputs.depth_inverted);
-    constants.camera_motion_included = 1;
+    constants.camera_motion_included = env_u8("LARP_SLFG_CAMERA", &SLFG_CAMERA).unwrap_or(1);
     constants.motion_vectors_3d = 0;
     constants.reset = u8::from(reset);
-    constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
+    constants.motion_vectors_jittered = env_u8("LARP_SLFG_JITTERED", &SLFG_JITTERED).unwrap_or_else(|| u8::from(inputs.vectors_jittered));
+    if let Some(dilated) = env_u8("LARP_SLFG_DILATED", &SLFG_DILATED) {
+        constants.motion_vectors_dilated = dilated;
+    }
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
@@ -1686,7 +1706,7 @@ fn streamline_frame(
         static STUCK: AtomicU32 = AtomicU32::new(0);
         static TRIES: AtomicU32 = AtomicU32::new(0);
         const SL_STUCK_AFTER: u32 = 600;
-        const SL_STUCK_TRIES: u32 = 1;
+        const SL_STUCK_TRIES: u32 = 3;
         if presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
@@ -1696,6 +1716,8 @@ fn streamline_frame(
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
                 crate::streamline::dlssg(false, count);
+                // Force a clean reset=1 frame on re-enable so stale clip_to_prev_clip matrices aren't reused.
+                *earlier = None;
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
                     tries,

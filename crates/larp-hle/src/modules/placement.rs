@@ -236,6 +236,12 @@ pub fn start() {
     }
 }
 
+/// Number of logical CPUs in the fast-core affinity mask when hybrid/CCD
+/// pinning is active; `None` when threads are not restricted to a subset.
+pub fn fast_core_count() -> Option<usize> {
+    bound_to().map(|mask| mask.count_ones() as usize)
+}
+
 /// The processors the title's threads and the layer's frame threads are
 /// bound to (the module's text): in [`Mode::Fast`] the host's better cores
 /// within the process's processors, where they are fewer than those;

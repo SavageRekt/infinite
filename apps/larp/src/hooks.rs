@@ -289,13 +289,18 @@ fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
+/// The budget for a `w` x `h` output, matching `ui_layout()` so both Series X
+/// and Series S stay within the title's `< 2 MiB` slack check in
+/// `tex_backbuffers_create_q` (preventing `0x80000003` startup crashes on
+/// Series S at 4K, ultrawide, or with `LARP_LEGACY_UI=0`).
 pub(crate) fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
-    if (w, h) == (3840, 2160) || w == 0 || h == 0 {
+    if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    let has_ui_plane = (w, h) != (3840, 2160) && std::env::var("LARP_LEGACY_UI").as_deref() != Ok("0");
+    let ui_bytes = if has_ui_plane { 2 * surface(3840, 2160) } else { 0 };
+    u32::try_from((ui_bytes + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
@@ -307,6 +312,9 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
     }
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
+        if stock == size {
+            continue;
+        }
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
@@ -320,7 +328,9 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    if patched > 0 {
+        tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    }
 }
 
 static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);

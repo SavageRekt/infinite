@@ -123,7 +123,7 @@ fn precise_sleep(d: Duration) {
         return;
     }
     let target = Instant::now() + d;
-    let coarse_margin = Duration::from_micros(1500);
+    let coarse_margin = Duration::from_micros(600);
     if d > coarse_margin {
         std::thread::sleep(d - coarse_margin);
     }

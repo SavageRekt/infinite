@@ -1592,6 +1592,18 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    /// Wall-clock fallback so trimming still runs during 0-frame loading screens.
+    looked_at: Option<std::time::Instant>,
+}
+
+fn kept_mips_cap_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_KEPT_MIPS_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+    })
 }
 
 impl Store {
@@ -1677,10 +1689,24 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        if let Some(cap) = kept_mips_cap_bytes() {
+            while self.kept_bytes > cap {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
+            if self.kept.is_empty() {
+                return;
+            }
+        }
+        let now = std::time::Instant::now();
+        if self.looked == frame
+            && self.looked_at.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(50))
+        {
             return;
         }
         self.looked = frame;
+        self.looked_at = Some(now);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}

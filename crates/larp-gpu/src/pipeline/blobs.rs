@@ -788,6 +788,22 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
+fn ensure_prefix_dir(dir: &Path, name: &str) -> std::io::Result<()> {
+    static CREATED: std::sync::OnceLock<[std::sync::atomic::AtomicBool; 256]> = std::sync::OnceLock::new();
+    let table = CREATED.get_or_init(|| std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)));
+    if name.len() >= 2
+        && let Ok(bucket) = u8::from_str_radix(&name[..2], 16)
+    {
+        if table[bucket as usize].load(Relaxed) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir.join(&name[..2]))?;
+        table[bucket as usize].store(true, Relaxed);
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(name: &str, blob: &[u8], replace: bool) {
@@ -799,9 +815,7 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     }
     let began = Instant::now();
     let tmp = path.with_extension("tmp");
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    let written = ensure_prefix_dir(&dir, name)
         .and_then(|()| {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;

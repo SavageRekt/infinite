@@ -77,6 +77,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+pub use host::apply_dark_titlebar_raw;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

@@ -156,9 +156,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
-    if matches!(console, Console::SeriesX) {
-        crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
-    }
+    crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

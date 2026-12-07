@@ -620,9 +620,21 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (capped at `BUILT` on hybrid
+/// CPUs whose fast-core mask has <= 8 logical CPUs, such as Intel Core Ultra
+/// without HT, to prevent multi-second P-core oversubscription freezes).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        if let Some(fast) = larp_hle::modules::placement::fast_core_count()
+            && fast <= 8
+        {
+            tracing::info!(
+                fast_cores = fast,
+                workers = BUILT,
+                "recording threads: hybrid CPU with <= 8 fast logical CPUs; keeping {BUILT} workers to avoid P-core oversubscription (override with LARP_SUBRENDER_WORKERS)"
+            );
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {

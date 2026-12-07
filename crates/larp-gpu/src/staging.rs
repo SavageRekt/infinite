@@ -105,6 +105,21 @@ impl Staging {
             };
             self.arenas[i].used = 0;
             self.current = Some(i);
+            // Reclaim idle trailing 16 MiB arenas past 2 spares so post-loading
+            // upload spikes don't stay pinned in host RAM for the whole session.
+            // Popping only from the back never invalidates indices held by live Pieces.
+            while self.arenas.len() > 2 {
+                let last = self.arenas.len() - 1;
+                if Some(last) == self.current {
+                    break;
+                }
+                let a = &self.arenas[last];
+                if a.waiting == 0 && a.sent_in <= finished {
+                    self.arenas.pop();
+                } else {
+                    break;
+                }
+            }
         }
         Ok(self.cut_current(piece))
     }

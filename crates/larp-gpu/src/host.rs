@@ -12512,19 +12512,22 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if crate::overlay::shown() {
+                if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+                crate::overlay::record(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -13395,6 +13398,13 @@ fn switch_borderless(hwnd: HWND) {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
         }
+        // Restore a maximized or minimized window first so Windows applies the
+        // borderless monitor rect cleanly without retaining maximized offsets.
+        if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
+            || windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+        {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
@@ -13444,7 +13454,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
@@ -13457,7 +13467,36 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        apply_dark_titlebar(hwnd);
+        Ok(hwnd)
+    }
+}
+
+/// Applies Windows 10/11 immersive dark title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+pub fn apply_dark_titlebar(hwnd: HWND) {
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> windows::core::HRESULT;
+    // SAFETY: dynamically loads dwmapi.dll (standard on Win10/11) and sets dark title bar attribute.
+    unsafe {
+        let Ok(dwm) = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("dwmapi.dll")) else {
+            return;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(dwm, windows::core::s!("DwmSetWindowAttribute")) else {
+            return;
+        };
+        let set_attr: DwmSetWindowAttributeFn = core::mem::transmute(proc);
+        let dark: i32 = 1;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+ / Win11), 19 = pre-20H1 fallback.
+        if set_attr(hwnd, 20, core::ptr::from_ref(&dark).cast(), size_of::<i32>() as u32).is_err() {
+            let _ = set_attr(hwnd, 19, core::ptr::from_ref(&dark).cast(), size_of::<i32>() as u32);
+        }
+    }
+}
+
+/// Raw-pointer wrapper of [`apply_dark_titlebar`] for callers using `windows-sys`.
+pub fn apply_dark_titlebar_raw(hwnd: *mut core::ffi::c_void) {
+    if !hwnd.is_null() {
+        apply_dark_titlebar(HWND(hwnd));
     }
 }
 
