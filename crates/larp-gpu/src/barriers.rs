@@ -1077,10 +1077,33 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
+/// Maps a legacy D3D12 resource state to tight enhanced-barrier `(sync, access)`
+/// masks so transitions (e.g. around FSR upscaler dispatches) don't force a
+/// full `SYNC_ALL` / `ACCESS_COMMON` GPU pipeline stall.
+fn state_sync_access(state: u32) -> (u32, u32) {
+    match crate::host::texture_state(state) {
+        0 => (SYNC_ALL, ACCESS_COMMON),
+        0x4 => (0x40, 0x8),                                        // RENDER_TARGET
+        0x8 => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),        // UNORDERED_ACCESS
+        0x10 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),  // DEPTH_WRITE
+        0x20 => (SYNC_DEPTH_STENCIL, 0x40),                        // DEPTH_READ
+        0x40 => (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),    // NON_PIXEL_SHADER_RESOURCE
+        0x80 => (0x10, ACCESS_SHADER_RESOURCE),                    // PIXEL_SHADER_RESOURCE
+        0xc0 => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),        // BOTH SHADER_RESOURCE
+        0x400 => (SYNC_COPY, ACCESS_COPY_DEST),                    // COPY_DEST
+        0x800 => (SYNC_COPY, ACCESS_COPY_SOURCE),                  // COPY_SOURCE
+        0x1000 => (0x400, 0x1000),                                 // RESOLVE_DEST
+        0x2000 => (0x400, 0x2000),                                 // RESOLVE_SOURCE
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    let (sync_before, access_before) = state_sync_access(before);
+    let (sync_after, access_after) = state_sync_access(after);
     let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
+        sync: [sync_before, sync_after],
+        access: [access_before, access_after],
         layout: [state_layout(before), state_layout(after)],
         resource,
         sub: [subresource, 0, 0, 0, 0, 0],

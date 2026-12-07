@@ -165,7 +165,7 @@ impl Pending {
                 !asked
             };
             if released {
-                if IN_WAIT.load(Ordering::Relaxed) != 0 {
+                if IN_WAIT.load(Ordering::SeqCst) != 0 {
                     let (lock, done) = &DONE;
                     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                     done.notify_all();
@@ -192,7 +192,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        if IN_WAIT.load(Ordering::Relaxed) != 0 {
+        if IN_WAIT.load(Ordering::SeqCst) != 0 {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -346,13 +346,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
-        if waits_for_all() || cull {
+        // Always wait for compute, bake, and cullfirst pipelines so lighting/sky/hair/skin caches
+        // are never dropped. For regular non-lasting graphics pipelines during gameplay, cap wait
+        // time to 12 ms per frame and let the 24 background workers compile in parallel instead of
+        // freezing a recording thread for seconds on newly-visible shaders during fast movement.
+        if p.lasting() || cull {
+            wait_for(p, frame);
+        } else if waits_for_all() && HOLD.load(Ordering::Relaxed) {
             wait_for(p, frame);
         } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
-            }
+            wait_graphics_budgeted(p, frame, Duration::from_millis(12));
         }
     }
     p.made.get()?.as_ref()
@@ -465,7 +468,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+    if IN_WAIT.fetch_add(1, Ordering::SeqCst) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
             Some(e) => e.ended = None,
@@ -510,11 +513,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
         e.longest = e.longest.max(waited);
-        if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if IN_WAIT.fetch_sub(1, Ordering::SeqCst) == 1 {
             e.ended = Some(Instant::now());
         }
     } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+        IN_WAIT.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1095,6 +1098,39 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Short budgeted wait for non-lasting graphics pipelines during gameplay:
+/// waits up to `budget` per frame on the background worker pool (never claiming
+/// a 500–800 ms synchronous Vulkan compile onto a title recording thread), so
+/// fast camera movement and cutscene transitions compile in parallel across all
+/// workers without multi-second freezes.
+fn wait_graphics_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: wait graphics budgeted");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let left = budget.saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    IN_WAIT.fetch_add(1, Ordering::SeqCst);
+    until_made(p, left);
+    IN_WAIT.fetch_sub(1, Ordering::SeqCst);
+    let waited = started.elapsed().min(left);
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - waited);
+        }
+    }
+}
 
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
