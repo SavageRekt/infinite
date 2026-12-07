@@ -599,6 +599,14 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     if !enabled() {
+        if message == wm::WM_SETCURSOR
+            && (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+            // SAFETY: plain Win32 query/cursor call on the window's thread.
+            && unsafe { wm::GetForegroundWindow() == hwnd }
+        {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return Some(1);
+        }
         return None;
     }
     crate::mouselook::window_message(hwnd, message, lparam);

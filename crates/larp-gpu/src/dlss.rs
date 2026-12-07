@@ -56,7 +56,12 @@ use crate::object::This;
 /// `LARP_UPSCALER=off` leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UPSCALER").map_or(true, |v| {
+            let v = v.trim();
+            !(v.eq_ignore_ascii_case("off") || v == "0")
+        })
+    })
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.

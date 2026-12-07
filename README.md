@@ -14,6 +14,7 @@
 ## Credits
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors is the base of this project (GPL-3.0-or-later).
+- **[LARP](https://github.com/larp-dev/larp)** and its community contributors (GPL-3.0-or-later).
 - **[CNF](https://github.com/Oryx89/cnf)** by Oryx89 and its contributors (GPL-3.0-or-later).
 - **GIMZZY** (`GIMZZY larp`, GPL-3.0-or-later).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors (GPL-2.0-only) served as a reference for layer behavior.
