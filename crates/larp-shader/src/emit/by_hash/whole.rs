@@ -17,9 +17,9 @@
     //   counts over the tile's lanes, and through LDS (0x79f0, 0x7ad8).
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
-    // WaveWideMade keeps all 64 console lanes together for 8x8 tile shadow boxes without
-    // WaveWide's skip-removal barrier explosion (prevents 8x4 blocky hair/shoulder shadows).
-    (0x0a5ecfee6b79e13b, Rule::WaveWideMade),
+    // Disabled Rule::WaveWide for 0x0a5ecfee6b79e13b: under Wave32 (e.g. RTX 4090) it emitted
+    // 194 barriers inside nested tile/light loops (35-83 ms/frame GPU bottleneck vs 0.44 ms).
+    // (0x0a5ecfee6b79e13b, Rule::WaveWide),
     // Tiled shadow cascade programs: must use Rule::LanePairs (moving them to stripped_gone.rs
     // caused 0xf133e35efed2a48a to fail translation at 0x1eb4 and drop tiled cascade lighting/shadows).
     (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
