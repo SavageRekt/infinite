@@ -63,6 +63,7 @@ fn build() -> &'static [u8; 32] {
             hash.update(source.as_bytes());
         }
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hash.update(b"infinite-v0.6.0");
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the

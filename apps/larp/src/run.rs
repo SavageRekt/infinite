@@ -404,22 +404,26 @@ struct LoaderLock {
 
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = lock();
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+        let _release = Release(self);
+        f()
     }
 }

@@ -37,6 +37,7 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         File {
             lines: text.lines().map(str::to_owned).collect(),
         }
@@ -145,14 +146,13 @@ pub(super) fn when(when: When) -> String {
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
-        "; The compatibility layer's settings for this title: the title's graphics settings, which the
-; console build has no menu for, and the layer's own options.
+        "; Infinite settings for this title: graphics settings and Infinite runner options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
-; each change here at once, keeping these comments. An environment variable that sets the same thing
-; (each option's comment names it) wins over this file. Unknown keys and values not listed are
-; reported in the log and ignored.
+; `default` leaves the title's own value (or Infinite's default): with every key at
+; default this file changes nothing. The F10 menu shows the same options and writes
+; each change here at once, keeping these comments. An environment variable that sets
+; the same thing (each option's comment names it) wins over this file. Unknown keys and
+; values not listed are reported in the log and ignored.
 ",
     );
     for page in [Page::Picture, Page::Untested] {

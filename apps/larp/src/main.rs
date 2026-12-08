@@ -199,7 +199,8 @@ fn main() -> Result<()> {
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) if p.is_dir() => format!("{}", p.display()),
+        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };

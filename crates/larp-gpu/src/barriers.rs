@@ -795,6 +795,28 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Deduplicates identical global barriers (and collapses the whole list to a single `FULL`
+    /// barrier when `FULL` is present), reducing D3D12 / VKD3D-Proton barrier overhead.
+    fn dedup_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].contains(&g) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1030,6 +1052,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

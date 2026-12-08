@@ -7,9 +7,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -56,8 +57,15 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
     routines().retain(|&(id, ..)| id != registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// Process-local map of each hooked window's original procedure (replaces
+/// `SetPropW`/`GetPropW`, which fail with `ERROR_NOT_ENOUGH_MEMORY` and hang
+/// frame 1 when the Windows session global atom table is full, #2322).
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Initial caption for top-level title windows (replaces the title's internal
+/// codename before the FPS ticker takes over).
+const INFINITE_WINDOW_TITLE: PCWSTR = w!("Infinite");
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -74,10 +82,11 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let title = if parent.is_null() { INFINITE_WINDOW_TITLE } else { name };
+    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
@@ -106,6 +115,10 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if parent.is_null() && !hwnd.is_null() {
+        // SAFETY: top-level window we just created.
+        unsafe { wm::SetWindowTextW(hwnd, INFINITE_WINDOW_TITLE) };
+    }
     hook(hwnd);
     hwnd
 }
@@ -154,10 +167,13 @@ fn hook(hwnd: HWND) {
         return;
     }
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // stored in our process-local map before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd as usize, title);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     larp_gpu::apply_dark_titlebar_raw(hwnd);
@@ -195,12 +211,19 @@ extern "system" fn window_proc(
         return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+    let title = {
+        let mut map = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            map.remove(&(hwnd as usize))
+        } else {
+            map.get(&(hwnd as usize)).copied()
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+    };
+    unsafe {
+        let Some(title) = title.filter(|&p| p != 0) else {
+            return wm::DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }

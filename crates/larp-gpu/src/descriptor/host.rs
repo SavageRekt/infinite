@@ -516,7 +516,7 @@ impl HostHeap {
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(1);
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,

@@ -74,13 +74,13 @@ fn entries() -> Option<PathBuf> {
         ENTRIES
             .get_or_init(|| {
                 if crate::pix::capturing() {
-                    dir.join("blobs-pix")
+                    dir.join("blobs-pix-v060")
                 } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
+                    dir.join(format!("blobs-{host}-v060"))
                 } else if let Some(win) = crate::host::adapter_blob_key() {
-                    dir.join(format!("blobs-win-{win}"))
+                    dir.join(format!("blobs-win-{win}-v060"))
                 } else {
-                    dir.join("blobs")
+                    dir.join("blobs-v060")
                 }
             })
             .clone(),

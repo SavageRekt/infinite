@@ -30,7 +30,8 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float4 clean(float4 v) { return isfinite(v) ? max(v, 0.0) : 0.0; }
+// Wine's builtin d3dcompiler_47 lacks SM4 `isfinite()`; range check handles NaN, +/-Inf, and < 0.
+float4 clean(float4 v) { return (v >= 0.0 && v <= 3.402823e38) ? v : 0.0; }
 float4 at_plane(float2 uv) {
     float2 f = (uv - place.xy) / (place.zw - place.xy);
     if (any(f < 0.0) || any(f > 1.0)) return 0.0;

@@ -952,11 +952,15 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
+    let is_top = s.top;
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_top || old.as_ref().is_some_and(|o| o.top) {
+        HEAP_SLOTS_GEN.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -977,6 +981,9 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    /// Cached upload buffer holding packed `(table, offsets)` so unchanged frames
+    /// avoid per-TLAS `l.scratch` allocations and CPU `memcpy`s.
+    gpu_buf: Option<(ID3D12Resource, u64, u64)>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -996,7 +1003,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
+    let (at, entries): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
         let m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1004,7 +1011,7 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let live = m
+        let entries = m
             .as_ref()
             .map(|m| {
                 m.iter()
@@ -1013,18 +1020,64 @@ fn live() -> Arc<Live> {
                     .collect()
             })
             .unwrap_or_default();
-        (at, live)
+        (at, entries)
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
+    // (in the order of the title addresses: the map's; consume `entries` to avoid double-cloning Arcs/COM refs)
+    let n = entries.len();
+    let mut table = Vec::with_capacity(n * 2);
+    let mut offsets = Vec::with_capacity(n);
+    let mut buffers = Vec::with_capacity(n);
+    let mut ranges = Vec::with_capacity(n);
+    let mut leases = Vec::new();
+    let mut spans = Vec::new();
+    for (title_addr, gpu_addr, res, range, lease, span) in entries {
+        table.push(title_addr);
+        table.push(gpu_addr);
+        buffers.push(res);
+        match range {
+            Some(r) => {
+                offsets.push(r.at as u32);
+                ranges.push(r);
+            }
+            None => offsets.push(NONE),
+        }
+        if let Some(l) = lease {
+            leases.push(l);
+        }
+        if let Some(s) = span {
+            spans.push(s);
+        }
+    }
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
+    let table_bytes = (table.len() as u64 * 8).max(16);
+    let offsets_off = (table_bytes + 255) & !255;
+    let offsets_bytes = (offsets.len() as u64 * 4).max(16);
+    let total_bytes = offsets_off + offsets_bytes;
+    let gpu_buf = host()
+        .and_then(|h| h.shared_scratch(crate::hostmem::Pool::RayTracing, total_bytes))
+        .map(|(res, ptr)| {
+            // SAFETY: `total_bytes` of mapped upload memory; table and offsets fit at their aligned offsets.
+            unsafe {
+                if !table.is_empty() {
+                    std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), ptr, table.len() * 8);
+                }
+                if !offsets.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        offsets.as_ptr().cast::<u8>(),
+                        ptr.add(offsets_off as usize),
+                        offsets.len() * 4,
+                    );
+                }
+                let base = res.GetGPUVirtualAddress();
+                (res, base, base + offsets_off)
+            }
+        });
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        gpu_buf,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -1169,12 +1222,14 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
         }
-        if let Some(r) = &s.ranges {
+        if let Some(r) = &s.ranges && list.first(Arc::as_ptr(r) as usize) {
             list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
-                list.hold(Box::new(r.clone()));
+                if list.first(Arc::as_ptr(r) as usize) {
+                    list.hold(Box::new(r.clone()));
+                }
                 pool + r.at
             }
             None => pool,
@@ -1662,11 +1717,20 @@ const H_DISPATCHES: usize = 3;
 const H_NONE_SHOWN: usize = 4;
 static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Generation counter bumped whenever heap structure slots or top-level structures change,
+/// letting [`heap_structures`] skip redundant mutex locking and Vec allocations when a command
+/// list has already kept the current generation.
+static HEAP_SLOTS_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// High-bit tag for [`HostList::first`] generation tokens (never collides with user-space pointers).
+const HEAP_GEN_TAG: usize = 0x8000_0000_0000_0000;
+
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    HEAP_SLOTS_GEN.fetch_add(1, Ordering::Relaxed);
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -1734,6 +1798,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            HEAP_SLOTS_GEN.fetch_add(1, Ordering::Relaxed);
             return;
         }
     }
@@ -1761,6 +1826,7 @@ impl Drop for Remake {
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
+            HEAP_SLOTS_GEN.fetch_add(1, Ordering::Relaxed);
             s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
@@ -1798,6 +1864,11 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    let slot_gen = HEAP_SLOTS_GEN.load(Ordering::Acquire);
+    let token = HEAP_GEN_TAG | ((slot_gen as usize) & !HEAP_GEN_TAG);
+    if !list.first(token) {
+        return true;
+    }
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -2143,7 +2214,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
+            const PREFER_FAST_TRACE: u32 =
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+            const PREFER_FAST_BUILD: u32 =
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+            // Static streamed world geometry: built once into Slab memory, traced every frame at 4K.
+            job.flags = (job.flags & !(0x20 | PREFER_FAST_BUILD)) | PREFER_FAST_TRACE;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2230,13 +2306,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        // The copy's positions: for non-updatable BLASes (e.g. static world compaction),
+        // `from_range` is immutable and can be shared directly via Arc without running the
+        // `COPY` compute shader or allocating a duplicate pool range.
+        let share_positions = !top && !from.updatable;
+        let range = if share_positions {
+            from_range.clone()
+        } else {
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            })
+        };
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
@@ -2252,7 +2334,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        let copied_positions = if let (Some(f), Some(r)) = (&from_range, &range) {
+        let copied_positions = if !share_positions
+            && let (Some(f), Some(r)) = (&from_range, &range)
+        {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
@@ -2981,14 +3065,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let (table_gpu, offsets_gpu) = if let Some((buf, tg, og)) = &live.gpu_buf {
+            l.keep(buf);
+            (*tg, *og)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((tg, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((og, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            (tg, og)
+        };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -2996,6 +3086,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
+            if written.is_empty() {
+                // Once before the batch: the instance array in the positions pool may be written
+                // again in place after a prior dispatch on this list read it.
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            }
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
@@ -3007,9 +3102,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.counts)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3019,12 +3111,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = vec![uav_barrier_for(&ready.counts)];
+        let mut barriers = Vec::with_capacity(written.len() + 1);
+        barriers.push(uav_barrier_for(&ready.copies._pool));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
+        l.keep(&ready.copies._pool);
         for w in &written {
             l.keep(w);
         }
@@ -3368,11 +3462,11 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the preceding BuildRaytracingAccelerationStructure batch already
+        // emitted a UAV barrier, so only the state transition to COPY_SOURCE is needed here.
         unsafe {
             l.list.ResourceBarrier(&[
                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
             ]);
         }
         l.keep(&post.resource);
@@ -3419,8 +3513,6 @@ fn give_sizes(
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -3611,7 +3703,9 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                // SAFETY: borrowed pointer; D3D12_RESOURCE_BARRIER never calls Release(),
+                // avoiding the COM AddRef leak that `resource.clone()` would cause.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

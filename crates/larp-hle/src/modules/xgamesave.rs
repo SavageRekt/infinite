@@ -283,6 +283,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 

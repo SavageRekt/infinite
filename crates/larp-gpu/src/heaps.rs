@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -137,6 +137,143 @@ fn pool_for(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
+/// Low-watermark free bytes in a Card/Upload pool that triggers background pre-allocation.
+const AHEAD_LOW: u64 = 48 << 20;
+
+/// Whether background heap pre-warming (`LARP_HEAP_AHEAD`, default ON) is enabled.
+/// Inspired by GimzzyLarp V4.0.4: prepares video/upload memory ahead of time so
+/// world-load and gameplay bursts do not stall recording threads in `CreateHeap`.
+fn heap_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_HEAP_AHEAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+static AHEAD_WAKE: (Mutex<u8>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn wake_ahead(kind: Kind) {
+    if !heap_ahead_enabled() || !matches!(kind, Kind::Card | Kind::Upload) {
+        return;
+    }
+    let bit = 1u8 << (kind as usize);
+    let mut mask = AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if (*mask & bit) == 0 {
+        *mask |= bit;
+        AHEAD_WAKE.1.notify_one();
+    }
+}
+
+fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    }
+}
+
+fn preallocate_one(device: &ID3D12Device, kind: Kind) {
+    if kind == Kind::Card && !crate::cardmem::may_grow(HEAP) {
+        return;
+    }
+    {
+        let pool = pool_for(kind as usize);
+        if pool.refused {
+            return;
+        }
+        let free_total: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+        if free_total >= HEAP {
+            return;
+        }
+    }
+    let desc = heap_desc(kind);
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain heap creation on background thread (D3D12 device is free-threaded).
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.ok().and(heap) else {
+        return;
+    };
+    crate::made::at("heap of placed buffers (ahead)", HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::host::name(&heap, || "a pre-warmed heap of placed buffers".into());
+    let mut free = BTreeMap::new();
+    free.insert(0, HEAP);
+    let entry = Heap { heap, free, free_bytes: HEAP };
+    let mut pool = pool_for(kind as usize);
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(entry),
+        None => pool.heaps.push(Some(entry)),
+    }
+}
+
+/// Spawns the background heap pre-warmer once on startup: pre-stocks upload and
+/// card heaps before world load and replenishes pools proactively whenever free
+/// headroom drops below `AHEAD_LOW` (48 MiB).
+pub(crate) fn prewarm(device: &ID3D12Device) {
+    if !heap_ahead_enabled() || crate::host::on_wine() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let dev = device.clone();
+    // Wrap ID3D12Device for Send (D3D12 devices are free-threaded).
+    struct SendDev(ID3D12Device);
+    unsafe impl Send for SendDev {}
+    let dev = SendDev(dev);
+    STARTED.call_once(move || {
+        let _ = std::thread::Builder::new()
+            .name("infinite-heap-ahead".into())
+            .spawn(move || {
+                let dev = dev;
+                // Pre-stock 2 x 128 MiB upload heaps + 1 x 128 MiB card heap before world load.
+                for _ in 0..2 {
+                    let desc = heap_desc(Kind::Upload);
+                    let mut heap: Option<ID3D12Heap> = None;
+                    if unsafe { dev.0.CreateHeap(&desc, &mut heap) }.is_ok()
+                        && let Some(heap) = heap
+                    {
+                        crate::made::at("heap of placed buffers (prewarm)", HEAP);
+                        crate::hostmem::heap_of_pieces(Kind::Upload.place(), HEAP);
+                        crate::host::name(&heap, || "a pre-warmed upload heap".into());
+                        let mut free = BTreeMap::new();
+                        free.insert(0, HEAP);
+                        let mut pool = pool_for(Kind::Upload as usize);
+                        pool.heaps.push(Some(Heap { heap, free, free_bytes: HEAP }));
+                    }
+                }
+                preallocate_one(&dev.0, Kind::Card);
+                tracing::info!("heaps: pre-warmed upload & VRAM heaps (LARP_HEAP_AHEAD=1)");
+                loop {
+                    let mask = {
+                        let mut m = AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while *m == 0 {
+                            m = AHEAD_WAKE.1.wait(m).unwrap_or_else(|e| e.into_inner());
+                        }
+                        std::mem::replace(&mut *m, 0)
+                    };
+                    if (mask & (1 << (Kind::Upload as usize))) != 0 {
+                        preallocate_one(&dev.0, Kind::Upload);
+                    }
+                    if (mask & (1 << (Kind::Card as usize))) != 0 {
+                        preallocate_one(&dev.0, Kind::Card);
+                    }
+                }
+            });
+    });
+}
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
@@ -159,28 +296,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let result = (h.heap.clone(), i, at);
+            if matches!(kind, Kind::Card | Kind::Upload) {
+                let free_total: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+                if free_total < AHEAD_LOW {
+                    drop(pool);
+                    wake_ahead(kind);
+                }
+            }
+            return Some(result);
         }
         if pool.refused {
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
+    let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
@@ -240,8 +370,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let spares = if kind == Kind::Upload as usize && heap_ahead_enabled() { 2 } else { 1 };
+        let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && empty_count > spares {
             pool.heaps[heap].take()
         } else {
             None

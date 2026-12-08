@@ -275,7 +275,7 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
+    let mut title = vec![span(1, "INFINITE SETTINGS", Tone::Heading)];
     let mut column = 46;
     for (i, name) in ["Picture", "Untested"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };

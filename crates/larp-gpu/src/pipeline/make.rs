@@ -123,6 +123,19 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // AMD RDNA 4 compiler crash guard (breakable-glass alpha prepass): skip on AMD
+        // unless LARP_AMD_GLASS_PREPASS=1.
+        if crate::host::is_amd()
+            && self.shaders.iter().any(|s| s.hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d"))
+            && !std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")
+        {
+            tracing::info!(pipeline = %self.key, "pipeline: skipped on AMD (breakable-glass prepass crash guard)");
+            let _ = self.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {

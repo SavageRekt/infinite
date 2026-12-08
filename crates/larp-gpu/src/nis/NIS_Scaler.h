@@ -257,7 +257,7 @@ NVF getY(NVF3 rgba)
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
     NVF luma = NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
-    luma = (!(luma >= NVF(0.0f)) || isinf(luma)) ? NVF(0.0f) : luma;
+    luma = (luma >= NVF(0.0f) && luma <= NVF(3.402823e38f)) ? luma : NVF(0.0f);
     return sqrt(luma) * kHDRCompressionFactor;
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
