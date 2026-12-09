@@ -55,7 +55,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+    LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, SYNC_COPY,
+};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -395,23 +398,24 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// set again by its next draw or dispatch. Returns `true` when the pass was
+/// recorded (so DLSS's UAV writes to `output` were already synchronized).
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) -> bool {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+        return false;
     }
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return false };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return false };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return false };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -435,8 +439,38 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    // Exact compute->copy and copy->compute barriers (no SYNC_ALL stalls):
+    // `output` was just written by DLSS compute UAV and will be written by NIS
+    // compute UAV; `copy` is our private texture only read by NIS and written
+    // by CopyTextureRegion.
+    let output_there = crate::barriers::texture_barrier(
+        output,
+        [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+        FIRST,
+    );
+    let copy_there = crate::barriers::texture_barrier(
+        &copy,
+        [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+        [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+        FIRST,
+    );
+    let output_back = crate::barriers::texture_barrier(
+        output,
+        [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
+        [LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS],
+        FIRST,
+    );
+    let copy_back = crate::barriers::texture_barrier(
+        &copy,
+        [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        [LAYOUT_COPY_DEST, LAYOUT_COMMON],
+        FIRST,
+    );
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
@@ -462,6 +496,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     list.keep(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
+    true
 }
 
 /// For the settings menu: which sharpener runs, or why none.

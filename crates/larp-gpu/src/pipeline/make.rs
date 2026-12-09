@@ -123,9 +123,10 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        // AMD RDNA 4 compiler crash guard (breakable-glass alpha prepass): skip on AMD
-        // unless LARP_AMD_GLASS_PREPASS=1.
+        // Windows AMD (`amdxc64`) RDNA 4 compiler crash guard (breakable-glass alpha prepass):
+        // skip on Windows AMD unless LARP_AMD_GLASS_PREPASS=1 (Linux RADV is unaffected).
         if crate::host::is_amd()
+            && !crate::host::on_wine()
             && self.shaders.iter().any(|s| s.hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d"))
             && !std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")
         {
@@ -1294,9 +1295,36 @@ fn next() -> Arc<Pending> {
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    let mut workers = if let Ok(v) = std::env::var("LARP_PRELOAD_THREADS") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "low" => (logical / 4).max(1),
+            "medium" | "med" => (logical / 2).max(2),
+            "high" => (logical * 3 / 4).clamp(2, 24),
+            "max" | "full" => logical.clamp(2, 32),
+            s => s.parse::<usize>().map(|n| n.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
+        }
+    } else {
+        let base = (logical * 3 / 4).clamp(2, 24);
+        // Windows AMD `amdxc64` compiler crashes under heavy parallel load (#208); cap at 8.
+        if crate::host::is_amd() && !crate::host::on_wine() {
+            base.min(8)
+        } else {
+            base
+        }
+    };
+    workers = workers.max(1);
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+fn worker_stack_size() -> Option<usize> {
+    if let Ok(v) = std::env::var("LARP_WORKER_STACK_MB") {
+        if let Ok(mb) = v.trim().parse::<usize>() {
+            return if mb == 0 { None } else { Some(mb.clamp(1, 1024) << 20) };
+        }
+    }
+    // Under Wine, vkd3d-proton's DXIL-to-SPIR-V translation can recurse past the 2 MiB default.
+    crate::host::on_wine().then_some(64 << 20)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1305,9 +1333,13 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
+        let stack = worker_stack_size();
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-pipelines-{i}"))
+            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+            if let Some(bytes) = stack {
+                builder = builder.stack_size(bytes);
+            }
+            let spawned = builder
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.

@@ -4,27 +4,31 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.6.0)
+## Features & Improvements (v0.7.0)
 
-- **4K 60fps Ray Tracing Optimizations:**
-  - Zero-leak targeted RT UAV barriers (`transmute_copy`, eliminating COM refcount/VRAM leaks and redundant full-GPU `NULL` UAV stalls during BVH builds).
-  - `PREFER_FAST_TRACE` forced on rehydrated static world BLASes for faster hardware RT-core traversal at 4K.
-  - Cached GPU-side `Live` BLAS lookup table (zero per-TLAS PCIe scratch allocations/copies on unchanged frames).
-  - Immutable `Arc<Range>` sharing on static BLAS compaction copies (skips redundant `COPY` compute dispatches and pool UAV barriers).
-  - Generation-cached `heap_structures()` & deduplicated `list.hold` in `rt::structure()` to cut CPU RT dispatch overhead.
-  - Zero-allocation global barrier deduplication (`barriers::dedup_globals`), 1024-stripe multiplicative-hashed descriptor locking by default (`LARP_DESCRIPTOR_STRIPES=1`), and scratch `Vec` reuse in `draw::State::stage_lists`.
-- **Stutter-Free World Loading & Memory Pre-Warming:**
-  - Background VRAM & upload heap pre-warming (`LARP_HEAP_AHEAD=1`) before world load and on low-watermark headroom.
-  - Lock-free virtual-drive file path lookups, DirectStorage command-vector capacity reuse, coalesced texture detiling (`SwizzleTable`), and single-lock frame pacing.
-  - Crash & hang protection: process-local window proc map (fixes Frame-1 hang on full Windows global atom table), RAII DLL loader lock, stale `.tmp-*` pipeline cache retry, PE/TLS/relocation bounds checks, UTF-16/BOM/ANSI `settings.ini` support, AMD glass prepass crash guard, and 64-lane RADV glass banding fix.
-- **Clean Infinite Branding & Fresh Cache:**
-  - Clean `Infinite v0.6.0 | ... fps` window titlebar (never leaks internal title codenames), `INFINITE SETTINGS` F10 menu, and isolated v0.6.0 shader/pipeline caches so stale caches are never loaded.
+- **Unified Single-Binary Runner (Windows NVIDIA + Windows AMD + Linux/Proton):**
+  - One `larp.exe` runtime-detects GPU vendor and Wine/Proton automatically — no separate NVIDIA, AMD, or Linux zips required.
+  - **Windows AMD:** Automatic small host-copy packing into 256 KiB heaps on <10 GB AMD cards (`-430 MB` VRAM, `LARP_PACK_COPIES`), automatic 1,000,000-slot view heap on AMD (preserving NVIDIA's 2,097,152-slot heap), `[WaveSize(32)]` on RT replacement shaders, and `amdxc64` 8-worker cap & glass-prepass crash guard (gated to Windows AMD so Linux RADV isn't restricted).
+  - **Linux / Proton:** Single-return DXIL pass under Wine (`bitcode::single_return`, fixing vkd3d-proton / RADV structurizer crashes) and automatic 64 MiB pipeline worker stacks under Wine (`LARP_WORKER_STACK_MB`).
+- **4K & 1440p GPU / Ray Tracing / CPU Performance:**
+  - Optimized ray-traced shadow shaders (`trace_shadow_rays.hlsli`: `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, hoisted descriptor/shift loads, vectorized `Load2`/`Load3`/`Load4`), `PREFER_FAST_TRACE` forced on all static world BLASes, batched `TRIANGLES` index reads, and targeted per-resource UAV/texture barriers across `host.rs`, `rt.rs`, `barriers.rs`, `dlss.rs`, and `sharpen.rs`.
+  - **4x faster archive loading** via per-worker `ReOpenFile` handle pooling on SSD/NVMe drives (`dstorage.rs`).
+  - **`mimalloc` global allocator** eliminating cross-thread system-heap lock contention during shader translation and command recording.
+  - **Lock-free incremental descriptor-stage sweeping** outside `submitted.lock()`, shared 16 MiB `ownedslab` heaps for small GPU-owned copies (`LARP_OWNED_SLAB`), fixed-function D3D12 state deduplication, and zero-QI `OMSetDepthBounds`.
+  - **Source-only shader cache keys:** version bumps no longer wipe your shader cache.
+- **Infinite Launcher-Styled In-Game F10 GUI & Multi-Color F9 Perf HUD:**
+  - Full CPU-rasterized (0% GPU cost) `INFINITE SETTINGS` F10 menu matching Infinite Launcher with glowing `∞` sidebar badge, 6 organized categories (*Display*, *Ray Tracing*, *Shadows*, *World*, *Water*, *System*), full Win32 mouse & wheel page-scrolling support, and concise player-friendly descriptions for all 77 settings.
+  - Multi-color spectrum frame-time bar graph in the F9 performance overlay.
+- **Stability & Visual Fixes:**
+  - Fixed 30-minute descriptor-table crash (`index out of bounds`), u64 `rectangles()` vertex-range/scratch overflow checks, RT index buffer block-record sizing, COM fence reference retention on held queue waits/signals, 10 missing 32-lane NVIDIA tiled shadow `Rule::LanePairs` entries (fixes stair-stepped shadows), and rounded reciprocals for quantizers (fixes 4x4 blocky SSR reflections).
 
 ## Credits
 
-Infinite stands on the shoulders of the major upstream projects in this ecosystem:
+Infinite stands on the shoulders of the major upstream projects and community contributors in this ecosystem:
 
-- **[LarpCity](https://github.com/larpcity/larp)** (`larp` v1.2.4 community fixes, stability, performance, and shader improvements, GPL-3.0-or-later).
+- **[LarpCity](https://github.com/larpcity/larp)** (`v1.3.0` & `v1.2.x` by `gamingwithhomie` and contributors — `dstorage` multi-handle reader pool, `mimalloc`, `ownedslab`, incremental `stage::sweep()`, fixed-function state dedup, `single_return` Wine pass, tiled shadow & SSR fixes, and crash fixes, GPL-3.0-or-later).
+- **Kicsizee** (`copyheaps` small host-copy packing for <10 GB AMD cards, `#3169`).
+- **TrinityForever15** (`LARP_OWNED_SLAB=0` test switch and RDNA2 research).
 - **GimzzyLarp** (`GimzzyLarp` V4.0.4 VRAM pre-warming, shadow/hair defaults, AMD crash guards, and world-load freeze research, GPL-3.0-or-later).
 - **[CNF](https://github.com/Oryx89/cnf)** by Oryx89 and contributors (original base, GPL-3.0-or-later).
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (GPL-3.0-or-later).

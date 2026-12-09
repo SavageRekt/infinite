@@ -22,6 +22,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// The process's allocator: mimalloc v3 whose per-thread heaps keep the
+/// translation workers and the recording threads from queueing on the
+/// system heap's locks.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
 #[derive(Parser)]
 #[command(
     name = "larp",

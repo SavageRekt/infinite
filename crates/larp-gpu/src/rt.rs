@@ -2670,6 +2670,17 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    // Static (non-updatable) BLASes are built once and traced every frame by
+    // millions of 1440p/4K rays; prefer fast hardware RT-core traversal.
+    // Applied here so `prebuild` and `record_jobs` always agree on sizes.
+    let flags = if !top && flags & ALLOW_UPDATE == 0 {
+        (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+    } else {
+        flags
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3142,6 +3153,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // Unique destination AS buffers written by this batch, for targeted post-build UAV barriers.
+    let mut built_buffers: Vec<ID3D12Resource> = Vec::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables.iter().find(|t| t.0 == k);
@@ -3283,6 +3296,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
+            if !built_buffers.iter().any(|b| b.as_raw() == resource.as_raw()) {
+                built_buffers.push(resource.clone());
+            }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
@@ -3418,7 +3434,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Targeted UAV barriers on only the written AS buffers and positions pool
+        // (post-build buffer is transitioned UAV->COPY_SOURCE in `give_sizes`),
+        // avoiding a full-GPU NULL UAV stall during 1440p/4K frame overlap.
+        let mut after = Vec::with_capacity(built_buffers.len() + usize::from(!writes.is_empty()));
+        for b in &built_buffers {
+            after.push(uav_barrier_for(b));
+        }
+        if !writes.is_empty() {
+            after.push(uav_barrier_for(&ready.copies._pool));
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3975,32 +4003,38 @@ float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
-float3 vertex(uint v) {
-    uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+float3 vertex(uint v, uint max_v) {
+    uint a = vbias + stride * min(v, max_v);
+    switch (format) {
+        case 6u: return asfloat(vb.Load3(a));
+        case 10u: return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
+        case 34u: return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
+        case 13u: return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
+        case 37u: return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
+        case 11u: return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
+        case 35u: return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+        case 24u: {
+            uint w = vb.Load(a);
+            return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+        }
+        case 28u: return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
+        case 31u: return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
+        case 49u: return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
+        case 51u: return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+        default: return float3(0.0, 0.0, 0.0);
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
+uint3 triangle_indices(uint t) {
+    if (index_size == 0u) return uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
     if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        if ((a & 2u) == 0u) {
+            return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+        }
+        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
     }
-    return ib.Load(ibias + 4u * k);
+    return ib.Load3(ibias + 12u * t);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -4022,10 +4056,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
     uint area = 4u * (geometries + 2u);
+    uint max_v = vertices - 1u;
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 idx = triangle_indices(t);
+        float3 p0 = placed(vertex(idx.x, max_v), r0, r1, r2);
+        float3 p1 = placed(vertex(idx.y, max_v), r0, r1, r2);
+        float3 p2 = placed(vertex(idx.z, max_v), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));

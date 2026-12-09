@@ -59,12 +59,17 @@ mod fsrfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
+mod copyheaps;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -83,6 +88,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod ownedslab;
 pub mod overlay;
 pub mod pipeline;
 mod primitive;

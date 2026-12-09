@@ -485,6 +485,23 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Every block that returns branches to one block that returns, as DXC
+    /// writes a function. Fixes vkd3d-proton dxil-spirv / RADV crashes under
+    /// Wine when a loop has both a return exit and a merge exit.
+    pub fn single_return(&mut self) {
+        let returning: Vec<usize> = (0..self.blocks.len())
+            .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if returning.len() < 2 {
+            return;
+        }
+        let ret = self.new_block();
+        self.blocks[ret].term = Some(Term::Ret);
+        for b in returning {
+            self.blocks[b].term = Some(Term::Br(ret));
+        }
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)

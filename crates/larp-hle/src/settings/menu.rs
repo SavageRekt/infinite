@@ -5,12 +5,20 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_game::settings::When;
+use larp_gpu::overlay::{self, LauncherMenu, MenuItem, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+
+/// Lock-free flag for the window procedure to know when the F10 menu is open.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn is_open() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -28,24 +36,177 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
-/// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
+/// Options shown at once in the settings card; the list scrolls past them.
+const VISIBLE: usize = 12;
+const CATEGORY_COUNT: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Display = 0,
+    RayTracing = 1,
+    Shadows = 2,
+    World = 3,
+    Water = 4,
+    System = 5,
+}
+
+const CATEGORIES: [Category; CATEGORY_COUNT] = [
+    Category::Display,
+    Category::RayTracing,
+    Category::Shadows,
+    Category::World,
+    Category::Water,
+    Category::System,
+];
+
+impl Category {
+    const fn name(self) -> &'static str {
+        match self {
+            Category::Display => "Display",
+            Category::RayTracing => "Ray Tracing",
+            Category::Shadows => "Shadows",
+            Category::World => "World",
+            Category::Water => "Water",
+            Category::System => "System",
+        }
+    }
+
+    const fn subtitle(self) -> &'static str {
+        match self {
+            Category::Display => "Frame pacing, DLSS / FSR upscaling, frame gen, and display.",
+            Category::RayTracing => "Hardware ray tracing, global illumination, and reflections.",
+            Category::Shadows => "Sun, local, soft, foliage, and terrain shadow quality.",
+            Category::World => "Textures, lighting, volumetrics, hair, foliage, and LODs.",
+            Category::Water => "Water simulation, tessellation, and reflection resolution.",
+            Category::System => "Async compute, VRS, fine texture LODs, and engine flags.",
+        }
+    }
+}
+
+/// Maps each setting key to its AAA in-game menu category and display sort order.
+fn classify(key: &str) -> (Category, u16) {
+    match key {
+        // --- Display & Upscaling ---
+        "frame_rate" => (Category::Display, 1),
+        "upscaler" => (Category::Display, 2),
+        "upscaler_mode" => (Category::Display, 3),
+        "dlss_preset" => (Category::Display, 4),
+        "upscaler_sharpening" => (Category::Display, 5),
+        "mip_lod_bias" => (Category::Display, 6),
+        "frame_generation" => (Category::Display, 7),
+        "frame_generator" => (Category::Display, 8),
+        "reflex" => (Category::Display, 9),
+        "scaling_mode" => (Category::Display, 10),
+        "taa" => (Category::Display, 11),
+        "sync_interval" => (Category::Display, 12),
+        "gamma" => (Category::Display, 13),
+        "motion_blur" => (Category::Display, 14),
+        "motion_blur_limit" => (Category::Display, 15),
+        "motion_blur_scale" => (Category::Display, 16),
+        "vehicle_camera" => (Category::Display, 17),
+
+        // --- Ray Tracing ---
+        "rt_directional_shadows" => (Category::RayTracing, 1),
+        "rt_local_shadows" => (Category::RayTracing, 2),
+        "rt_dynamic_shadows" => (Category::RayTracing, 3),
+        "rt_lod_light_shadows" => (Category::RayTracing, 4),
+        "bvh_quality" => (Category::RayTracing, 5),
+        "global_illumination_quality" => (Category::RayTracing, 6),
+        "reflection_quality" => (Category::RayTracing, 7),
+        "mirror_quality" => (Category::RayTracing, 8),
+        "ssro_sample_count" => (Category::RayTracing, 9),
+
+        // --- Shadows ---
+        "directional_shadow_quality" => (Category::Shadows, 1),
+        "local_shadow_quality" => (Category::Shadows, 2),
+        "shadow_soft_shadows" => (Category::Shadows, 3),
+        "directional_screen_space_shadow_quality" => (Category::Shadows, 4),
+        "shadow_alpha_shadow_quality" => (Category::Shadows, 5),
+        "shadow_alpha_tinted_shadows" => (Category::Shadows, 6),
+        "shadow_grass_shadows" => (Category::Shadows, 7),
+        "shadow_long_shadows" => (Category::Shadows, 8),
+        "shadow_particle_shadows" => (Category::Shadows, 9),
+        "world_height_shadow_quality" => (Category::Shadows, 10),
+
+        // --- World & Detail ---
+        "texture_detail" => (Category::World, 1),
+        "texture_quality" => (Category::World, 2),
+        "texture_streaming_quality" => (Category::World, 3),
+        "max_tex_upgrades_per_frame" => (Category::World, 4),
+        "manual_mip_bias" => (Category::World, 5),
+        "lighting_quality" => (Category::World, 6),
+        "volumetrics_quality" => (Category::World, 7),
+        "volumetrics_lighting_quality" => (Category::World, 8),
+        "volumetrics_raymarch_resolution_unclamped" => (Category::World, 9),
+        "tessellation" => (Category::World, 10),
+        "pom_quality" => (Category::World, 11),
+        "subsurface_scatter_quality" => (Category::World, 12),
+        "alpha_transmission" => (Category::World, 13),
+        "particle_quality" => (Category::World, 14),
+        "decal_quality" => (Category::World, 15),
+        "deepsurface_quality" => (Category::World, 16),
+        "timecycle_quality" => (Category::World, 17),
+        "lens_flares_screen_res_div_exponent" => (Category::World, 18),
+        "damage_models_enabled" => (Category::World, 19),
+        "fur_display_quality" => (Category::World, 20),
+        "hair_simulation_quality" => (Category::World, 21),
+        "hair_gpu_memory_budget" => (Category::World, 22),
+        "tree_quality" => (Category::World, 23),
+        "tree_tessellation_enabled" => (Category::World, 24),
+        "grass_lod" => (Category::World, 25),
+        "lod_scale" => (Category::World, 26),
+        "imposter_quality" => (Category::World, 27),
+        "small_cull_threshold" => (Category::World, 28),
+        "vehicle_hd_count" => (Category::World, 29),
+        "vehicle_lod_bias" => (Category::World, 30),
+        "vehicle_max_texture_quality" => (Category::World, 31),
+        "ped_max_texture_quality" => (Category::World, 32),
+        "ped_prop_max_texture_quality" => (Category::World, 33),
+        "weapon_max_texture_quality" => (Category::World, 34),
+        "decoration_resolution_shift" => (Category::World, 35),
+
+        // --- Water ---
+        "water_quality" => (Category::Water, 1),
+        "water_lighting_quality" => (Category::Water, 2),
+        "water_simulation_quality" => (Category::Water, 3),
+        "water_surface_wave_sim_quality" => (Category::Water, 4),
+        "water_tessellation_quality" => (Category::Water, 5),
+        "water_reflection_ssr" => (Category::Water, 6),
+        "water_reflection_res_x" => (Category::Water, 7),
+        "water_reflection_res_y" => (Category::Water, 8),
+
+        // --- System & Advanced ---
+        "async_compute_enabled" => (Category::System, 1),
+        "transfer_queues_enabled" => (Category::System, 2),
+        "vrs_enabled" => (Category::System, 3),
+        "map_msaa" => (Category::System, 4),
+        "graphics_quality_preset" => (Category::System, 5),
+        "desired_fps" => (Category::System, 6),
+        "sharpen_intensity" => (Category::System, 7),
+        "tex_lod_scale_global" => (Category::System, 20),
+        "tex_lod_scale_mat_high" => (Category::System, 21),
+        "tex_lod_scale_mat_med" => (Category::System, 22),
+        "tex_lod_scale_mat_low" => (Category::System, 23),
+        "tex_lod_scale_buildings" => (Category::System, 24),
+        "tex_lod_scale_objects" => (Category::System, 25),
+        "tex_lod_scale_hd" => (Category::System, 26),
+        "tex_lod_scale_orphan_hd" => (Category::System, 27),
+        "tex_lod_scale_lod" => (Category::System, 28),
+        "tex_lod_scale_slod1" => (Category::System, 29),
+        "tex_lod_scale_slod2" => (Category::System, 30),
+        "tex_lod_scale_slod3" => (Category::System, 31),
+        "tex_lod_scale_slod4" => (Category::System, 32),
+        _ => (Category::System, 100),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
     page: usize,
-    /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    /// Per category: the option the cursor is on and the first one shown.
+    cursor: [usize; CATEGORY_COUNT],
+    top: [usize; CATEGORY_COUNT],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,14 +220,18 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
-
-/// The options of page `page`, by index into the state's: not one given
-/// at the launch alone.
+/// The options of category `page`, sorted in AAA in-game menu order.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
-        .collect()
+    let want = CATEGORIES[page % CATEGORIES.len()];
+    let mut items: Vec<(u16, usize)> = (0..s.opts.len())
+        .filter(|&i| !s.opts[i].def.at_launch())
+        .filter_map(|i| {
+            let (cat, rank) = classify(s.opts[i].def.key);
+            (cat == want).then_some((rank, i))
+        })
+        .collect();
+    items.sort_by_key(|&(rank, idx)| (rank, idx));
+    items.into_iter().map(|(_, idx)| idx).collect()
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -93,6 +258,7 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            OPEN.store(true, Ordering::Relaxed);
             s.menu.swallow = false;
             show(s);
         }
@@ -130,11 +296,128 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    OPEN.store(false, Ordering::Relaxed);
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
     overlay::hide();
+}
+
+/// Mouse hover in logical F10 menu coordinates `(0..1100, 0..684)`.
+pub fn mouse_move(lx: f32, ly: f32) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !s.menu.open || s.menu.edit.is_some() {
+        return;
+    }
+    // Setting rows live inside x = 244..1064, y = 116..500 (12 rows * 32px).
+    if (244.0..=1064.0).contains(&lx) && (116.0..500.0).contains(&ly) {
+        let slot = ((ly - 116.0) / 32.0) as usize;
+        let page = s.menu.page % CATEGORIES.len();
+        let list = on_page(s, page);
+        let target = s.menu.top[page] + slot;
+        if target < list.len() && s.menu.cursor[page] != target {
+            s.menu.cursor[page] = target;
+            s.menu.note = None;
+            show(s);
+        }
+    }
+}
+
+/// Mouse click in logical F10 menu coordinates (`right`: right-click cycles previous / closes).
+pub fn mouse_click(lx: f32, ly: f32, right: bool) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !s.menu.open {
+        return;
+    }
+    // Click outside the menu window closes it.
+    if !(0.0..=1100.0).contains(&lx) || !(0.0..=684.0).contains(&ly) {
+        close(s);
+        return;
+    }
+    // 1. Left sidebar category pills: x = 14..198, y = 128 + i * 48 (height 38).
+    if !right && (14.0..=198.0).contains(&lx) && ly >= 128.0 {
+        let rel = ly - 128.0;
+        let idx = (rel / 48.0) as usize;
+        if idx < CATEGORIES.len() && (rel % 48.0) <= 38.0 {
+            s.menu.edit = None;
+            s.menu.note = None;
+            if s.menu.page != idx {
+                s.menu.page = idx;
+                show(s);
+            }
+            return;
+        }
+    }
+    // 2. Setting rows: x = 244..1064, y = 116..500 (12 rows * 32px).
+    if (244.0..=1064.0).contains(&lx) && (116.0..500.0).contains(&ly) {
+        let slot = ((ly - 116.0) / 32.0) as usize;
+        let page = s.menu.page % CATEGORIES.len();
+        let list = on_page(s, page);
+        let target = s.menu.top[page] + slot;
+        if let Some(&o) = list.get(target) {
+            s.menu.cursor[page] = target;
+            s.menu.edit = None;
+            s.menu.note = None;
+            if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                s.menu.note = Some(format!("Fixed by {var} in the environment: not changed here."));
+            } else {
+                let n = s.opts[o].def.choices.len() + 1;
+                let cur = index(s.opts[o].wanted);
+                let next = if right { (cur + n - 1) % n } else { (cur + 1) % n };
+                change(s, o, pick(next));
+            }
+            show(s);
+            return;
+        }
+    }
+    // Right-click elsewhere cancels edit or closes menu.
+    if right {
+        if s.menu.edit.is_some() {
+            s.menu.edit = None;
+            show(s);
+        } else {
+            close(s);
+        }
+    }
+}
+
+/// Mouse wheel scroll in the F10 menu: scrolls the page viewport (`top`) directly
+/// (`delta > 0` scrolls up, `< 0` scrolls down), keeping cursor in view.
+pub fn mouse_wheel(delta: i32) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !s.menu.open || delta == 0 {
+        return;
+    }
+    let page = s.menu.page % CATEGORIES.len();
+    let list = on_page(s, page);
+    let max_top = list.len().saturating_sub(VISIBLE);
+    if max_top == 0 {
+        return;
+    }
+    s.menu.edit = None;
+    s.menu.note = None;
+    let step = 3usize;
+    let cur_top = s.menu.top[page].min(max_top);
+    let new_top = if delta > 0 {
+        cur_top.saturating_sub(step)
+    } else {
+        (cur_top + step).min(max_top)
+    };
+    if new_top != cur_top {
+        s.menu.top[page] = new_top;
+        // Keep the highlighted row inside the visible window.
+        let cursor = &mut s.menu.cursor[page];
+        if *cursor < new_top {
+            *cursor = new_top;
+        } else if *cursor >= new_top + VISIBLE {
+            *cursor = new_top + VISIBLE - 1;
+        }
+        show(s);
+    }
 }
 
 fn act_on(s: &mut State, act: u32) {
@@ -162,9 +445,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + CATEGORIES.len() - 1) % CATEGORIES.len();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % CATEGORIES.len();
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -244,109 +527,51 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
-}
-
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-fn rule() -> Row {
-    row(Band::Rule, Vec::new())
-}
-
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+        When::Reset => ("resets", Tone::Now),
+        When::Start(_) => ("restart", Tone::Later),
     }
 }
 
-/// The panel for the menu as it stands, shown from the next present.
+/// The Infinite Launcher-styled panel for the menu as it stands.
 fn show(s: &State) {
-    let page = s.menu.page;
+    let page = s.menu.page % CATEGORIES.len();
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, "INFINITE SETTINGS", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
-    };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
+    let top = s.menu.top[page].min(list.len().saturating_sub(1));
+    let mut items = Vec::with_capacity(VISIBLE);
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
+            break;
         };
         let opt = &s.opts[o];
         let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-            }
+        let (value, value_tone, status, status_tone, editing) = match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            (Some((text, _)), _) => (text.clone(), Tone::Fixed, "env".to_owned(), Tone::Fixed, false),
             (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
-                    Tone::Value,
-                ));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                (opt.text(pick(e)), Tone::Value, w.to_owned(), t, true)
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                (opt.text(opt.wanted), Tone::Value, w.to_owned(), t, false)
             }
-        }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
+        };
+        items.push(MenuItem {
+            label: opt.def.label.to_owned(),
+            value,
+            value_tone,
+            status,
+            status_tone,
+            selected,
+            editing,
+        });
     }
-    rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected {
+    let about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, 66));
+    let (effect_text, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
@@ -355,11 +580,7 @@ fn show(s: &State) {
             ),
             _ => {
                 let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
+                let tone = if matches!(when, When::Now | When::Reset) { Tone::Now } else { Tone::Later };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
                     format!("This run: {}.", o.text(o.running))
                 } else {
@@ -370,33 +591,39 @@ fn show(s: &State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
-    }
-    rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+    let effect = wrap(&effect_text, 66);
+    let (note, note_tone) = if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+        ("No hooks for this build: the title's settings are not changed.".to_owned(), Tone::Fixed)
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        (s.menu.note.clone().unwrap_or(state_line), Tone::Later)
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
+    let hints = if s.menu.edit.is_some() {
+        vec![
+            ("Left/Right".to_owned(), "Choose".to_owned()),
+            ("Enter/A".to_owned(), "Apply".to_owned()),
+            ("Esc/B".to_owned(), "Cancel".to_owned()),
+        ]
+    } else {
+        vec![
+            ("Up/Down".to_owned(), "Move".to_owned()),
+            ("Left/Right".to_owned(), "Tab".to_owned()),
+            ("Enter/A".to_owned(), "Edit".to_owned()),
+            ("Esc/B".to_owned(), "Close".to_owned()),
+            ("F10".to_owned(), "Hide".to_owned()),
+        ]
+    };
+    overlay::show_menu(LauncherMenu {
+        categories: CATEGORIES.iter().map(|c| c.name().to_owned()).collect(),
+        active_category: page,
+        subtitle: CATEGORIES[page].subtitle().to_owned(),
+        counter: format!("{}/{}", if list.is_empty() { 0 } else { at + 1 }, list.len()),
+        items,
+        scroll_ratio: (top, VISIBLE, list.len()),
+        about,
+        effect,
+        effect_tone,
+        note,
+        note_tone,
+        hints,
     });
 }

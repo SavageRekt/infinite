@@ -1438,31 +1438,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
-        // Ensure NGX UAV writes to Output are visible before sharpening or
-        // subsequent passes read it on native D3D12.
-        if let Some(host_out) = crate::resource::host_resource(out) {
-            use windows::Win32::Graphics::Direct3D12::{
-                D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
-            };
-            let uav = [D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(Some(host_out.clone())),
-                    }),
-                },
-            }];
-            // SAFETY: an open host list and a live host resource; ResourceBarrier
-            // reads the barrier synchronously, then ManuallyDrop avoids releasing
-            // the reference prematurely.
-            unsafe { list.list.ResourceBarrier(&uav) };
-            let [uav] = uav;
-            let _ = std::mem::ManuallyDrop::into_inner(
-                std::mem::ManuallyDrop::into_inner(unsafe { uav.Anonymous.UAV }).pResource,
-            );
-        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1471,7 +1446,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out_raw, ctx.flags & FFX_HDR != 0);
+            let sharpened = crate::sharpen::record(list, state, out_raw, ctx.flags & FFX_HDR != 0);
+            // When sharpening did not run, ensure NGX UAV writes to Output are
+            // visible to subsequent passes via an enhanced texture UAV barrier
+            // (avoids mixing legacy ResourceBarrier onto enhanced-barrier title
+            // textures and avoids a redundant barrier when sharpening already
+            // synchronized Output).
+            if !sharpened
+                && let Some(host_out) = crate::resource::host_resource(out)
+            {
+                let uav = crate::barriers::texture_barrier(
+                    host_out,
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                    [crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::LAYOUT_UNORDERED_ACCESS],
+                    crate::barriers::WHOLE,
+                );
+                crate::barriers::record_textures(&list.list, &[uav]);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

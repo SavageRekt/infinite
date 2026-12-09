@@ -597,7 +597,66 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
+/// Converts Win32 client mouse coordinates `(lparam)` into logical F10 menu coordinates.
+fn f10_menu_coords(hwnd: *mut std::ffi::c_void, lparam: isize) -> Option<(f32, f32)> {
+    let (rx, ry, _rw, _rh, scale, bw, bh) = larp_gpu::overlay::menu_rect()?;
+    if scale <= 0.0 || bw == 0 || bh == 0 {
+        return None;
+    }
+    let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain client rect query on a valid window handle.
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let cw = (rect.right - rect.left).max(1) as f32;
+    let ch = (rect.bottom - rect.top).max(1) as f32;
+    let mx = (lparam as u32 & 0xFFFF) as i16 as f32;
+    let my = ((lparam as u32 >> 16) & 0xFFFF) as i16 as f32;
+    let bx = mx * (bw as f32 / cw);
+    let by = my * (bh as f32 / ch);
+    Some(((bx - rx as f32) / scale, (by - ry as f32) / scale))
+}
+
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // When the Infinite F10 settings menu is open, show the cursor and route
+    // mouse move / click / wheel events directly to it (swallowing clicks so
+    // nothing leaks to the game underneath).
+    if crate::settings::menu::is_open() {
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 system arrow cursor call on the window's thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_MOUSEMOVE => {
+                if let Some((lx, ly)) = f10_menu_coords(hwnd, lparam) {
+                    crate::settings::menu::mouse_move(lx, ly);
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN => {
+                if let Some((lx, ly)) = f10_menu_coords(hwnd, lparam) {
+                    crate::settings::menu::mouse_click(lx, ly, false);
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                if let Some((lx, ly)) = f10_menu_coords(hwnd, lparam) {
+                    crate::settings::menu::mouse_click(lx, ly, true);
+                }
+                return Some(0);
+            }
+            wm::WM_MOUSEWHEEL => {
+                let delta = i32::from((wparam >> 16) as u16 as i16);
+                crate::settings::menu::mouse_wheel(delta);
+                return Some(0);
+            }
+            wm::WM_LBUTTONUP | wm::WM_RBUTTONUP => return Some(0),
+            wm::WM_KILLFOCUS => forget_buttons(),
+            _ => {}
+        }
+        return None;
+    }
     if !enabled() {
         if message == wm::WM_SETCURSOR
             && (lparam & 0xFFFF) as u32 == wm::HTCLIENT

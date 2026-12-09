@@ -87,7 +87,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 32;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -232,7 +232,9 @@ mod sampler {
     }
 
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = [52, 211, 153];
+    /// Infinite Launcher sunset orange brand accent for HUD header.
+    const BRAND_ACCENT: [u8; 3] = [255, 107, 43];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -325,7 +327,16 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = vec![
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        span(0, "* INFINITE", Tone::Rgb(BRAND_ACCENT)),
+                        right("PERF  F9", Tone::Dim),
+                    ],
+                },
+                Row { band: Band::Head, spans: head },
+            ];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -363,6 +374,7 @@ mod sampler {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
+            rows.push(Row { band: Band::Rule, spans: Vec::new() });
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {

@@ -23,7 +23,7 @@
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
 mod file;
-mod menu;
+pub(crate) mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

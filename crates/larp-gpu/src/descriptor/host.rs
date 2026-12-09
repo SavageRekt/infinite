@@ -305,7 +305,13 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // Replacement shaders (`shader-replace`) have `PORTABLE_VIEWS` (1,000,000) slot
+        // indices built in; AMD cards keep 1,000,000 so lighting & RT shadows stay valid,
+        // while NVIDIA keeps `UNCAPPED_VIEWS` (2,097,152). `LARP_VIEW_HEAP=uncapped` opts in.
+        let uncapped = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let wide_ok = !crate::host::is_amd();
+        let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
