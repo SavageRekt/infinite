@@ -293,7 +293,7 @@ pub(crate) fn mip_lod_bias() -> f32 {
     }
     let scale = f32::from_bits(t as u32);
     if scale > 0.0 && scale < 0.99 {
-        scale.log2().clamp(-1.5, 0.0)
+        scale.log2().clamp(-1.0, 0.0)
     } else {
         0.0
     }
@@ -345,6 +345,9 @@ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
 /// for DLAA, Quality and Balanced.
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the 2nd-gen transformer model
+/// trained for Performance / Ultra Performance.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -503,6 +506,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
+    /// Explicit preset from `LARP_DLSS_PRESET`, or `0` for auto (K for Quality/Balanced/DLAA, M for Performance).
     preset: u32,
     negate_jitter: bool,
 }
@@ -634,7 +638,7 @@ pub fn ask_preset(p: u32) {
     ASKED_PRESET.store(p, Relaxed);
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The explicit preset asked (`LARP_DLSS_PRESET`: a letter or the number), else `0` (auto).
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
@@ -643,16 +647,17 @@ fn preset() -> u32 {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
+                    _ => 0,
                 },
             }
         }
-        Err(_) => PRESET_M,
+        Err(_) => 0,
     }
 }
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "auto (K/M)".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -1040,8 +1045,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: ceil(8 * (display / render)^2) Halton phases.
+            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)).ceil() as i32;
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1165,15 +1170,34 @@ fn make_feature(
         0 => ngx.preset,
         p => p,
     };
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, active_preset);
+    if active_preset != 0 {
+        for hint in [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, active_preset);
+        }
+    } else {
+        // NVIDIA recommended transformer routing: Preset K for DLAA/Quality/Balanced,
+        // Preset M for Performance/UltraPerformance.
+        for hint in [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, PRESET_K);
+        }
+        for hint in [
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+        ] {
+            map.set_u32(hint, PRESET_M);
+        }
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1198,7 +1222,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(active_preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1270,8 +1294,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) =
+        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0xD8), resource(0x138));
+    let reactive_state: u32 = read(desc, 0xD8 + std::mem::offset_of!(crate::ffx::Resource, state));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if !jitter[0].is_finite() {
         jitter[0] = 0.0;
@@ -1372,6 +1397,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // Forward the title's reactive mask to DLSS (`Bias.Current.Color.Mask`) to eliminate
+        // temporal ghosting on hair, foliage, reflections, and thin geometry (`LARP_DLSS_REACTIVE=0` disables).
+        static USE_REACTIVE: OnceLock<bool> = OnceLock::new();
+        let use_reactive = *USE_REACTIVE.get_or_init(|| {
+            std::env::var("LARP_DLSS_REACTIVE").map_or(true, |v| {
+                let v = v.trim();
+                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+            })
+        });
+        let reactive_moved = if use_reactive
+            && !reactive.is_null()
+            && crate::resource::host_side(reactive).is_some()
+            && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
+        {
+            let from = crate::fsr::legacy_state(reactive_state);
+            let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
+            Some((from, to))
+        } else {
+            None
+        };
+        let reactive_raw = if use_reactive { input(list, reactive) } else { None };
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -1424,6 +1471,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if let Some(mask) = reactive_raw {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask);
+                map.set_i32(c"DLSS.Input.Bias.Current.Color.Active", 1);
+            } else {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                map.set_i32(c"DLSS.Input.Bias.Current.Color.Active", 0);
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", scale[0]);
@@ -1438,6 +1492,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
+        if let Some((from, to)) = reactive_moved {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, to, from);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

@@ -52,8 +52,13 @@ impl Fields {
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
-            MipLODBias: if self.mip > 0 && self.max_lod > self.min_lod {
-                (self.bias + crate::dlss::mip_lod_bias()).clamp(-16.0, 15.99)
+            MipLODBias: if aniso && !compares && self.mode == 0 && self.mip > 0 && self.max_lod > self.min_lod {
+                let target = crate::dlss::mip_lod_bias();
+                if target < 0.0 {
+                    self.bias.min(target).clamp(-16.0, 15.99)
+                } else {
+                    self.bias
+                }
             } else {
                 self.bias
             },

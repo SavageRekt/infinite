@@ -1458,7 +1458,7 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.1");
+        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.2");
         tracing::info!(build, "Infinite {build} (github.com/SavageRekt/infinite)");
         // Pre-warm upload and VRAM heaps off the recording threads before world load.
         crate::heaps::prewarm(&device);
@@ -12362,7 +12362,7 @@ impl Meter {
                 }
             }
         }
-        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.1");
+        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.2");
         let text = format!("Infinite {build} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);

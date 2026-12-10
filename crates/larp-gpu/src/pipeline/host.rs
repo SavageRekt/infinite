@@ -735,8 +735,16 @@ impl HostPipeline {
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: if s.max_lod > s.min_lod {
-                        (s.mip_lod_bias + crate::dlss::mip_lod_bias()).clamp(-16.0, 15.99)
+                    // Only apply upscaler MipLODBias to plain anisotropic material samplers
+                    // (filter == 0x55, no comparison or min/max reduction), never to bloom/GI/SSR/post-FX
+                    // mip-chain samplers, and never stack on top of an already-negative title bias.
+                    MipLODBias: if s.filter == 0x55 && s.max_lod > s.min_lod {
+                        let target = crate::dlss::mip_lod_bias();
+                        if target < 0.0 {
+                            s.mip_lod_bias.min(target).clamp(-16.0, 15.99)
+                        } else {
+                            s.mip_lod_bias
+                        }
                     } else {
                         s.mip_lod_bias
                     },

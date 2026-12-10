@@ -671,12 +671,22 @@ pub unsafe fn applying(block: *mut u8) {
     }
 }
 
-/// Raises settings that have a known safe minimum floor.
-/// Ray-traced sun shadows run at Medium (1.0) at least to prevent 16x16 tile staircases at Low.
+/// Raises settings that have a known safe minimum floor, and applies Infinite's
+/// tuned graphics defaults when the user left a setting at `default`.
+/// - Ray-traced sun shadows run at Medium (1.0) at least to prevent 16x16 tile staircases at Low.
+/// - Motion blur stays ON (preserving native lighting and preventing flicker) while its
+///   default scale (0.15) and pixel limit (4.0) eliminate heavy console smearing on distant wires/edges.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
+    }
+    if written.is_none() {
+        match key {
+            "motion_blur_scale" => return Some(0.15),
+            "motion_blur_limit" => return Some(4.0),
+            _ => {}
+        }
     }
     written
 }
@@ -693,6 +703,10 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+        assert_eq!(floor("motion_blur_scale", None, 1.0), Some(0.15));
+        assert_eq!(floor("motion_blur_scale", Some(0.0), 1.0), Some(0.0));
+        assert_eq!(floor("motion_blur_limit", None, 16.0), Some(4.0));
+        assert_eq!(floor("motion_blur_limit", Some(8.0), 16.0), Some(8.0));
     }
 }
 

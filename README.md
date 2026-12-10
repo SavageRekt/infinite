@@ -4,9 +4,15 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.8.1)
+## Features & Improvements (v0.8.2)
 
-- **Windows Native D3D12 DLSS Crash Fix (`dlss.rs`):**
+- **Native-Quality Graphics & Upscaler Fixes (`sampler.rs`, `pipeline/host.rs`, `dlss.rs`, `settings.rs`):**
+  - **Fixed bloom/lighting/GI mip-chain corruption & double MipLODBias:** Restricted upscaler `MipLODBias` strictly to plain anisotropic material samplers (`filter == 0x55`, non-comparison, plain reduction), clamped to `[-1.0, 0.0]`, and switched to `.min()` instead of `+` so the title's own negative bias is never double-stacked to `-2.0` (eliminating blown-out hair/window bloom halos, roof shingle speckles, and lighting/reflection flicker).
+  - **DLSS Reactive Mask forwarding (`DLSS.Input.Bias.Current.Color.Mask`):** Forwarded the title's per-frame reactive mask (`FfxApiDispatchUpscale + 0xD8`) to NGX DLSS with proper D3D12 resource state transitions, eliminating temporal ghosting on hair, clothing, foliage, reflections, and distant power lines (`LARP_DLSS_REACTIVE=0` to disable).
+  - **Smart DLSS Transformer Preset Routing & Jitter Phase Fix:** Defaults to NVIDIA's recommended Preset K for DLAA/Quality/Balanced and Preset M for Performance/UltraPerformance (`auto (K/M)`), uses `.ceil()` for Halton jitter phase count, and logs the actual active preset.
+  - **Tuned Motion Blur Defaults:** Keeps `motion_blur = on` (preserving native lighting and preventing flicker) while defaulting `motion_blur_scale` to `0.15` and `motion_blur_limit` to `4` (with `0`, `0.1`, `0.15` scale and `1`, `2` limit added to F10) so distant wires and edges stay sharp without console smearing.
+
+- **Windows Native D3D12 DLSS Crash Fix (`dlss.rs`, v0.8.1):**
   - Fixed `0x80070057` (`E_INVALIDARG`) command list close failure on the first 3D frame after pipeline loading when using DLSS with sharpening off on Windows D3D12 (removed invalid `SYNC_COPY` bit from `SyncAfter` on the `LAYOUT_UNORDERED_ACCESS` / `ACCESS_UNORDERED_ACCESS` enhanced texture UAV barrier).
 
 - **Wave64-Folded Compute Shaders & Tile-Allocation Patch (`fold.rs`, `tile_alloc.rs`):**
