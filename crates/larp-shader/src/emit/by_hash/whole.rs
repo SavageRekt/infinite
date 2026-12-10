@@ -192,4 +192,8 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Deferred lighting pass (from larp-frontier / GimzzyLarp V4.5.1): 1920x1088 RGBA16F,
+    // 8x8 tiles (one console wave per tile). Without Rule::WaveWide, flat 8x4-pixel half-wave
+    // blocks are left unlit in shadowed and lit areas alike.
+    (0xf0c91b4d2578f5bf, Rule::WaveWide),
 ]
