@@ -37,6 +37,13 @@ struct Journal {
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
+    /// `ahead` sorted by start ([`Journal::settle`]), and per entry the
+    /// furthest end of it and those before it: a range is inside one asked
+    /// run when the runs starting at or before it reach past its end, found
+    /// by a binary search instead of a walk over every run at each refresh.
+    /// Stale (another length than `ahead`) while runs are being added; then
+    /// [`Journal::covers`] walks as before.
+    reach: Vec<usize>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -49,9 +56,38 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
+    reach: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
+
+impl Journal {
+    /// Sorts the asked runs and notes how far they reach, once they are all
+    /// added.
+    fn settle(&mut self) {
+        self.ahead.sort_unstable();
+        self.reach.clear();
+        let mut far = 0;
+        for &(_, b) in &self.ahead {
+            far = far.max(b);
+            self.reach.push(far);
+        }
+    }
+
+    /// Whether pages `[first, last)` lie inside one asked run.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        if self.reach.len() != self.ahead.len() || self.ahead.len() < 8 {
+            return self.ahead.iter().any(|&(a, b)| a <= first && last <= b);
+        }
+        let n = self.ahead.partition_point(|&(a, _)| a <= first);
+        n > 0 && self.reach[n - 1] >= last
+    }
+
+    fn clear_ahead(&mut self) {
+        self.ahead.clear();
+        self.reach.clear();
+    }
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -97,7 +133,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let j = &mut *j;
     j.asked += 1;
     j.ahead_asked = j.asked;
-    j.ahead.clear();
+    j.clear_ahead();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -113,6 +149,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
+    j.settle();
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -146,7 +183,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 pub(crate) fn ask_ahead_done() {
     let mut j = journal();
     if !j.kept {
-        j.ahead.clear();
+        j.clear_ahead();
     }
 }
 
@@ -196,6 +233,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             j.ahead.push((first, last));
         }
     }
+    j.settle();
     j.kept = !j.ahead.is_empty();
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
@@ -207,7 +245,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal();
     if j.kept {
         j.kept = false;
-        j.ahead.clear();
+        j.clear_ahead();
     }
 }
 
@@ -299,9 +337,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    j.covers(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -318,7 +354,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if j.covers(first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -570,54 +606,71 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
+    // The range's blocks that are not clean, as runs, read off the set in
+    // one ordered pass (no copy of it, nothing allocated while all are
+    // clean). A frame asks about some 10 GB of view memory, 150,000 blocks,
+    // nearly all clean: per-block lookups, then a copy of the clean blocks
+    // at every call, were most of the "guards" time. What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
+    let gaps = missing_runs(&g.clean, first, last);
+    if gaps.is_empty() {
         // Nothing written, mapped or new since the range was last taken.
         return written;
     }
-    let mut next_clean = 0;
     let mut uncommitted_until = first;
-    for block in first..=last {
-        while next_clean < clean.len() && clean[next_clean] < block {
-            next_clean += 1;
-        }
-        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
-            // Ordinary commits need no runtime mapping notification. Reuse
-            // this asking's query for the following blocks in the same region.
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
+    // Each run ends at a clean block or at `last`, which closes a pending
+    // protection as the walk over every block did.
+    for (from, to) in gaps {
+        for block in from..=to {
+            let mut open = block < to;
+            if open && g.absent.contains(&block) {
+                // Ordinary commits need no runtime mapping notification. Reuse
+                // this asking's query for the following blocks in the same region.
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                }
+                open = block >= uncommitted_until;
+                if open {
+                    g.absent.remove(&block);
+                }
             }
-            open = block >= uncommitted_until;
             if open {
-                g.absent.remove(&block);
+                written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                if g.protected.contains(&block) {
+                    // Written through the runtime, still read-only.
+                    g.clean.insert(block);
+                    // A view of its bytes mapped since ([`views_mapped`]) is
+                    // guarded now (none changes if all are read-only already).
+                    protect_aliases(&mut g, block, block + 1);
+                } else {
+                    run.get_or_insert(block);
+                    continue;
+                }
             }
-        }
-        if open {
-            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-            if g.protected.contains(&block) {
-                // Written through the runtime, still read-only.
-                g.clean.insert(block);
-                // A view of its bytes mapped since ([`views_mapped`]) is
-                // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
-            } else {
-                run.get_or_insert(block);
-                continue;
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
             }
-        }
-        if let Some(from) = run.take() {
-            protect(&mut g, from, block);
         }
     }
     drop(g);
     written
+}
+
+/// The runs `[from, to)` of blocks in `[first, last)` that `set` lacks, in
+/// order; empty, and nothing allocated, when it holds them all.
+fn missing_runs(set: &BTreeSet<usize>, first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut at = first;
+    for &b in set.range(first..last) {
+        if b > at {
+            runs.push((at, b));
+        }
+        at = b + 1;
+    }
+    if at < last {
+        runs.push((at, last));
+    }
+    runs
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -1692,5 +1745,71 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn missing_runs_are_the_complement() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..500 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let set: BTreeSet<usize> = (0..200).filter(|i| (seed >> (i % 61)) & 3 != 0 || i % 7 == 0).collect();
+            let (first, last) = ((seed % 50) as usize, 50 + (seed % 150) as usize);
+            let runs = missing_runs(&set, first, last);
+            let mut want = Vec::new();
+            for b in first..last {
+                if !set.contains(&b) {
+                    want.push(b);
+                }
+            }
+            let got: Vec<usize> = runs.iter().flat_map(|&(a, b)| a..b).collect();
+            assert_eq!(got, want);
+            assert!(runs.windows(2).all(|w| w[0].1 < w[1].0), "runs apart and in order");
+        }
+        assert!(missing_runs(&(0..10).collect(), 2, 8).is_empty());
+    }
+
+    #[test]
+    fn covers_matches_the_walk() {
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..300 {
+            let mut j = Journal {
+                asked: 0,
+                written: BTreeMap::new(),
+                found: Vec::new(),
+                ahead: Vec::new(),
+                reach: Vec::new(),
+                ahead_asked: 0,
+                kept: false,
+            };
+            for _ in 0..(next() % 40) {
+                let a = (next() % 1000) as usize;
+                j.ahead.push((a, a + 1 + (next() % 120) as usize));
+            }
+            let walk = |j: &Journal, f: usize, l: usize| j.ahead.iter().any(|&(a, b)| a <= f && l <= b);
+            let unsettled: Vec<(usize, usize, bool)> = (0..50)
+                .map(|_| {
+                    let f = (next() % 1100) as usize;
+                    let l = f + 1 + (next() % 60) as usize;
+                    (f, l, walk(&j, f, l))
+                })
+                .collect();
+            j.settle();
+            for (f, l, want) in unsettled {
+                assert_eq!(j.covers(f, l), want, "[{f}, {l}) in {:?}", j.ahead);
+            }
+        }
     }
 }

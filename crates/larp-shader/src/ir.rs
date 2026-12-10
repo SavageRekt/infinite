@@ -128,6 +128,16 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`): the machine words hold the
+    // console numbers and the upper copies, named through a base.
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -437,6 +447,7 @@ fn unspill(
             encoding,
             opcode,
             words: vec![word],
+            vgpr_base: (0, 0),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -1494,6 +1505,11 @@ const DROPPED: &[&str] = &[
     "v_clrexcp",
 ];
 
+/// The VGPRs the IR names: the machine's 0-255, and a folded program's twins
+/// (`gfx10::Instruction::vgpr_base`) below it too. A folded program whose two
+/// copies would need more does not fold (`fold::fits_host_regs`).
+pub const MAX_VGPRS: u16 = 256;
+
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
@@ -1876,4 +1892,13 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+/// The registers a machine instruction reads and writes, decoded as the given
+/// wave size: what a rewrite of a program's code (`crate::fold`) asks about
+/// instructions that are not in a [`Program`] yet. `None` for one the IR drops,
+/// or one whose fields do not decode.
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<Effects> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
 }

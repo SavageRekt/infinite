@@ -1993,6 +1993,8 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -2004,6 +2006,22 @@ pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     MADE.set(was);
     r
+}
+
+/// Lowers a folded program (`crate::fold`): one host wave is one console wave, so the
+/// console's control flow is uniform across it and a lane mask written in a block is the
+/// ballot of every console lane's bit, whatever lanes it holds outside EXEC
+/// ([`Lower::mask_dword`]). Exact.
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
+}
+
+/// Whether [`with_folded`] holds on this thread.
+pub(super) fn folded_on() -> bool {
+    FOLDED.get()
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -4443,7 +4461,9 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        // A folded program (`with_folded`) is one host wave per console wave: its control
+        // flow is the console's, uniform, so every block it reaches is one every lane runs.
+        let whole = folded_on() || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));

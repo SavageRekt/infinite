@@ -186,9 +186,75 @@ pub enum Dpp {
     Lanes { sel: u32, fi: bool },
 }
 
+impl Fields {
+    /// Adds `dst` to destination VGPRs and `src` to the others
+    /// (`Instruction::vgpr_base`; a folded program's upper copies).
+    fn move_vgprs(&mut self, dst: u16, src: u16) {
+        let mv = |op: &mut Operand, by: u16| {
+            if let Operand::Vector { reg, .. } = op {
+                // Machine words hold VGPRs 0-255 and `fold::fits_host_regs` keeps a
+                // program's two copies inside that (2 * n + 2 <= 255), so a twin's
+                // number fits the operand's byte.
+                *reg = (u16::from(*reg) + by) as u8;
+            }
+        };
+        match self {
+            Fields::Valu(v) => {
+                v.dst.iter_mut().for_each(|o| mv(o, dst));
+                v.src.iter_mut().for_each(|o| mv(o, src));
+            }
+            Fields::Vintrp { dst: d, src: s, .. } => {
+                mv(d, dst);
+                mv(s, src);
+            }
+            Fields::Ds { dst: d, addr, data, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+            }
+            Fields::Buffer { data, addr, rsrc, soffset, .. } => {
+                data.iter_mut().for_each(|o| mv(o, dst));
+                mv(addr, src);
+                mv(rsrc, src);
+                mv(soffset, src);
+            }
+            Fields::Image { data, addr, rsrc, sampler, .. } => {
+                mv(data, dst);
+                addr.iter_mut().for_each(|o| mv(o, src));
+                mv(rsrc, src);
+                if let Some(s) = sampler {
+                    mv(s, src);
+                }
+            }
+            Fields::Flat { dst: d, addr, data, saddr, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+                if let Some(a) = saddr {
+                    mv(a, src);
+                }
+            }
+            Fields::Exp { src: s, .. } => s.iter_mut().flatten().for_each(|o| mv(o, src)),
+            Fields::Sop { src: s, .. } => s.iter_mut().for_each(|o| mv(o, src)),
+            Fields::Smem { base, soffset, .. } => {
+                mv(base, src);
+                mv(soffset, src);
+            }
+            Fields::Sopp { .. } => {}
+        }
+    }
+}
+
 impl Instruction {
     /// Decodes the operand fields. `wave64` sizes lane masks.
     pub fn fields(&self, wave64: bool) -> Fields {
+        let mut f = self.fields_raw(wave64);
+        let (d, s) = self.vgpr_base;
+        if (d, s) != (0, 0) {
+            f.move_vgprs(d, s);
+        }
+        f
+    }
+
+    fn fields_raw(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));

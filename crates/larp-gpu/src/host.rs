@@ -1458,7 +1458,7 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.7.0");
+        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.0");
         tracing::info!(build, "Infinite {build} (github.com/SavageRekt/infinite)");
         // Pre-warm upload and VRAM heaps off the recording threads before world load.
         crate::heaps::prewarm(&device);
@@ -11809,6 +11809,29 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 3;
 
+/// `LARP_SWAP_BUFFERS` (2 to 4; unset: [`BUFFERS`]): the swap chain's back
+/// buffers. Back buffers are named by `GetCurrentBackBufferIndex` at each
+/// present, so nothing else counts them.
+fn swap_buffers() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let text = std::env::var("LARP_SWAP_BUFFERS").unwrap_or_default();
+        match text.trim() {
+            "" => BUFFERS,
+            t => match t.parse::<u32>() {
+                Ok(n @ 2..=4) => {
+                    tracing::info!("swap chain: {n} back buffers (LARP_SWAP_BUFFERS)");
+                    n
+                }
+                _ => {
+                    tracing::warn!("swap chain: LARP_SWAP_BUFFERS={t} is not 2, 3 or 4; {BUFFERS} back buffers");
+                    BUFFERS
+                }
+            },
+        }
+    })
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12339,7 +12362,7 @@ impl Meter {
                 }
             }
         }
-        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.7.0");
+        let build = option_env!("INFINITE_BUILD").unwrap_or("v0.8.0");
         let text = format!("Infinite {build} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
@@ -12446,7 +12469,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12644,7 +12667,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()

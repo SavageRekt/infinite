@@ -75,7 +75,44 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// The waiting slots, oldest first, and how many of them from the front
+/// carry their stamp. Stamps are only ever taken in queue order, up to the
+/// first entry whose frames are not yet over, so the stamped ones are always
+/// a prefix: [`Queue::stamp`] starts where it left off instead of walking
+/// the stamped ones again at every free (a driven run frees ~2,800 slots a
+/// frame with ~8,000 queued, which made that walk quadratic).
+struct Queue {
+    entries: VecDeque<Waiting>,
+    stamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new(), stamped: 0 }
+    }
+
+    /// Stamps the entries after the stamped prefix whose [`FRAMES`] frames
+    /// have begun by `frame`, with `started`, up to the first that has not.
+    fn stamp(&mut self, frame: u64, started: u64) {
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+            self.stamped += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<Waiting> {
+        let w = self.entries.pop_front()?;
+        if w.stamp != 0 {
+            self.stamped -= 1;
+        }
+        Some(w)
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -132,8 +169,8 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        q.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
     }
     send();
 }
@@ -153,21 +190,13 @@ pub(crate) fn send() {
     let mut early = 0u64;
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.entries.is_empty() {
             return;
         }
         // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
+        q.stamp(frame, started);
+        while let Some(w) = q.entries.front() {
+            let over = q.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -267,7 +296,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -298,4 +327,63 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walk as it was: every entry from the front, the stamped skipped.
+    fn stamp_by_walk(q: &mut VecDeque<Waiting>, frame: u64, started: u64) {
+        for w in q.iter_mut() {
+            if w.stamp != 0 {
+                continue;
+            }
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+        }
+    }
+
+    #[test]
+    fn cursor_matches_the_walk_and_the_stamped_prefix() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut q = Queue::new();
+        let mut walk: VecDeque<Waiting> = VecDeque::new();
+        let (mut frame, mut started, mut finished) = (0u64, 0u64, 0u64);
+        for step in 0..20_000u64 {
+            match next() % 8 {
+                // Frees, sometimes from a thread that read the frame a step late.
+                0..=3 => {
+                    let f = frame.saturating_sub(next() % 2);
+                    q.entries.push_back(Waiting { slot: step, frame: f, stamp: 0 });
+                    walk.push_back(Waiting { slot: step, frame: f, stamp: 0 });
+                }
+                4 => frame += 1,
+                5 => started += 1,
+                _ => finished = (finished + 1).min(started),
+            }
+            q.stamp(frame, started);
+            stamp_by_walk(&mut walk, frame, started);
+            while q.entries.front().is_some_and(|w| w.stamp != 0 && finished >= w.stamp) {
+                let a = q.pop_front().unwrap();
+                let b = walk.pop_front().unwrap();
+                assert_eq!((a.slot, a.stamp), (b.slot, b.stamp));
+            }
+            assert_eq!(q.entries.len(), walk.len());
+            for (a, b) in q.entries.iter().zip(&walk) {
+                assert_eq!((a.slot, a.stamp), (b.slot, b.stamp), "step {step}");
+            }
+            let prefix = q.entries.iter().take_while(|w| w.stamp != 0).count();
+            assert_eq!(q.stamped, prefix, "step {step}");
+            assert!(q.entries.iter().skip(prefix).all(|w| w.stamp == 0), "step {step}");
+        }
+    }
 }

@@ -194,19 +194,28 @@ pub fn use_console_timers() {
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    // From bandaid (dasidk), `LARP_QOS=high` (off unless set): the process also opts out of the system's
+    // throttling of its execution speed, so it is tagged High quality of service whatever its window's state
+    // (a window only visible or covered is otherwise Medium or Low and may be parked on slow cores).
+    let qos = std::env::var("LARP_QOS").is_ok_and(|v| v.trim() == "high");
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            | if qos { windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
+    let set = unsafe {
+        let set = SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+        set
+    };
+    if qos {
+        tracing::info!(ok = set != 0, "bandaid: the process is tagged High quality of service (LARP_QOS=high)");
     }
 }

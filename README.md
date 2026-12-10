@@ -4,7 +4,16 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.7.0)
+## Features & Improvements (v0.8.0)
+
+- **Wave64-Folded Compute Shaders & Tile-Allocation Patch (`fold.rs`, `tile_alloc.rs`):**
+  - Exact console wave64-to-wave32 compute folding (`fold.rs`) running two console lanes per host 32-lane wave, plus CNF's per-lane tile-list allocation patch (`LARP_TILE_ALLOC_PATCH`, on by default) preventing tile overwrites on 32-lane hosts.
+- **CPU, Memory Guard, Streaming & Audio Performance:**
+  - **2x faster DSP audio convolution (`dsp.rs`):** Real-input 1024-point packed complex FFT with contiguous twiddle tables and split re/im spectrum accumulation.
+  - **O(1) incremental slot-free stamping (`slotfree.rs`)** and **binary-searched guard range queries (`watch.rs`)** eliminating quadratic per-frame walks during heavy world streaming.
+  - **Expanded descriptor-stage ring buffer** (`stage.rs`, 6 MB) preventing streaming freezes when >4,096 views change per frame.
+  - **Creation-view mip slot tracking (`texevents.rs`, `LARP_CREATION_SLOTS`)** so bindless/indexed textures refresh immediately when their first mip arrives.
+  - **DLSS-G focus-loss guard (`dlssfg.rs`)** and configurable **`LARP_SWAP_BUFFERS`** (2–4 back buffers).
 
 - **Unified Single-Binary Runner (Windows NVIDIA + Windows AMD + Linux/Proton):**
   - One `larp.exe` runtime-detects GPU vendor and Wine/Proton automatically — no separate NVIDIA, AMD, or Linux zips required.

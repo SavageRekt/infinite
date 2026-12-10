@@ -1689,7 +1689,8 @@ fn streamline_frame(
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
+    // next frame). After SL_STUCK_TRIES quick tries it is still tried, only
+    // less often: menus and loading screens use the quick ones up.
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
@@ -1710,16 +1711,23 @@ fn streamline_frame(
         if presented >= 2 {
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
+        } else if !in_front() {
+            // Another program's window has the focus: Streamline then shows
+            // one frame a present by itself and generates again with the
+            // focus. Not stuck: nothing is counted and no try is used up, so
+            // the quick tries are whole when the player comes back.
+            STUCK.store(0, Relaxed);
+        } else {
             let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
+            let after = if TRIES.load(Relaxed) < SL_STUCK_TRIES { SL_STUCK_AFTER } else { SL_STUCK_AFTER * 10 };
+            if stuck >= after {
                 STUCK.store(0, Relaxed);
                 let tries = TRIES.fetch_add(1, Relaxed) + 1;
                 crate::streamline::dlssg(false, count);
                 // Force a clean reset=1 frame on re-enable so stale clip_to_prev_clip matrices aren't reused.
                 *earlier = None;
                 tracing::warn!(
-                    presents = SL_STUCK_AFTER,
+                    presents = after,
                     tries,
                     status = format_args!("{status:#x}"),
                     "DLSS frame generation: showed one frame a present that long; switched off to be \
@@ -1741,6 +1749,18 @@ fn streamline_frame(
         }
     }
     false
+}
+
+/// Whether the foreground window is one of this process's (the title's, the
+/// layer's own): asked only on a present DLSS-G generated nothing for.
+fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain queries; no foreground window gives process 0.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        process == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
