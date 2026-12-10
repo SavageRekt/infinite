@@ -1457,7 +1457,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             {
                 let uav = crate::barriers::texture_barrier(
                     host_out,
-                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY],
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_ALL_SHADING],
                     [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
                     [crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::LAYOUT_UNORDERED_ACCESS],
                     crate::barriers::WHOLE,

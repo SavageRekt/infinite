@@ -4,7 +4,10 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.8.0)
+## Features & Improvements (v0.8.1)
+
+- **Windows Native D3D12 DLSS Crash Fix (`dlss.rs`):**
+  - Fixed `0x80070057` (`E_INVALIDARG`) command list close failure on the first 3D frame after pipeline loading when using DLSS with sharpening off on Windows D3D12 (removed invalid `SYNC_COPY` bit from `SyncAfter` on the `LAYOUT_UNORDERED_ACCESS` / `ACCESS_UNORDERED_ACCESS` enhanced texture UAV barrier).
 
 - **Wave64-Folded Compute Shaders & Tile-Allocation Patch (`fold.rs`, `tile_alloc.rs`):**
   - Exact console wave64-to-wave32 compute folding (`fold.rs`) running two console lanes per host 32-lane wave, plus CNF's per-lane tile-list allocation patch (`LARP_TILE_ALLOC_PATCH`, on by default) preventing tile overwrites on 32-lane hosts.
