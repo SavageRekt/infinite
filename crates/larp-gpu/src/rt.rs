@@ -4028,11 +4028,13 @@ uint3 triangle_indices(uint t) {
     if (index_size == 0u) return uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
     if (index_size == 2u) {
         uint a = ibias + 6u * t;
-        uint2 w = ib.Load2(a & ~3u);
+        uint base = a & ~3u;
+        uint w0 = ib.Load(base);
+        uint w1 = ib.Load(base + 4u);
         if ((a & 2u) == 0u) {
-            return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+            return uint3(w0 & 0xFFFFu, w0 >> 16u, w1 & 0xFFFFu);
         }
-        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+        return uint3(w0 >> 16u, w1 & 0xFFFFu, w1 >> 16u);
     }
     return ib.Load3(ibias + 12u * t);
 }

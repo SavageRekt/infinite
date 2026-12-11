@@ -4,9 +4,15 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.8.2)
+## Features & Improvements (v0.8.3)
 
-- **Native-Quality Graphics & Upscaler Fixes (`sampler.rs`, `pipeline/host.rs`, `dlss.rs`, `settings.rs`):**
+- **Disappearing Geometry, DPI Scaling, RT BLAS & DLSS Fixes (`descriptor.rs`, `main.rs`, `dlss.rs`, `rt.rs`):**
+  - **Fixed live persistent `View::Placed` descriptor eviction (`descriptor.rs`):** Added per-entry `last_frame` tracking updated on creation and resolution (`view_at`), second-chance live protection (`PLACED_LIVE_FRAMES = 1800`) so active vehicle body shells, furniture, props, and world geometry descriptors are never FIFO-evicted mid-session, `stage::forgot` notification on stale eviction, and a 2M default `ownerless_cap` (`LARP_OWNERLESS_VIEWS`).
+  - **Fixed Windows DPI virtualization & 2/3 viewport capture cropping (`main.rs`):** Declared Per-Monitor DPI Awareness v2 (`SetProcessDpiAwarenessContext`) at process startup on Windows so 125%/150%/200% Windows display scaling renders crisp native pixels without DWM stretching or top-left capture black bars.
+  - **Fixed DLSS reactive mask barrier leak & Transformer K/M halo artifacts (`dlss.rs`):** Fixed early-return resource-state transition leak when DLSS feature creation fails, and made raw FSR reactive-mask forwarding to `DLSS.Input.Bias.Current.Color.Mask` opt-in (`LARP_DLSS_REACTIVE=1`) to prevent hard temporal-rejection halos on backlit hair and blocky windshield reflections under DLSS Transformer Preset K/M.
+  - **Safe 16-bit index reads in RT BLAS builder (`rt.rs`):** Replaced `ib.Load2(a & ~3u)` with two 4-byte `ib.Load` calls in `triangle_indices` so odd-triangle 16-bit index buffers can never suffer whole-`Load2` bounds-check zeroing on their final triangle.
+
+- **Native-Quality Graphics & Upscaler Fixes (`sampler.rs`, `pipeline/host.rs`, `dlss.rs`, `settings.rs`, v0.8.2):**
   - **Fixed bloom/lighting/GI mip-chain corruption & double MipLODBias:** Restricted upscaler `MipLODBias` strictly to plain anisotropic material samplers (`filter == 0x55`, non-comparison, plain reduction), clamped to `[-1.0, 0.0]`, and switched to `.min()` instead of `+` so the title's own negative bias is never double-stacked to `-2.0` (eliminating blown-out hair/window bloom halos, roof shingle speckles, and lighting/reflection flicker).
   - **DLSS Reactive Mask forwarding (`DLSS.Input.Bias.Current.Color.Mask`):** Forwarded the title's per-frame reactive mask (`FfxApiDispatchUpscale + 0xD8`) to NGX DLSS with proper D3D12 resource state transitions, eliminating temporal ghosting on hair, clothing, foliage, reflections, and distant power lines (`LARP_DLSS_REACTIVE=0` to disable).
   - **Smart DLSS Transformer Preset Routing & Jitter Phase Fix:** Defaults to NVIDIA's recommended Preset K for DLAA/Quality/Balanced and Preset M for Performance/UltraPerformance (`auto (K/M)`), uses `.ceil()` for Halton jitter phase count, and logs the actual active preset.

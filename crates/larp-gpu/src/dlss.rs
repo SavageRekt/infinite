@@ -1397,13 +1397,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        // Forward the title's reactive mask to DLSS (`Bias.Current.Color.Mask`) to eliminate
-        // temporal ghosting on hair, foliage, reflections, and thin geometry (`LARP_DLSS_REACTIVE=0` disables).
+        // Optional: forward the title's FSR reactive mask to DLSS (`Bias.Current.Color.Mask`).
+        // Off by default because feeding FSR's unscaled reactive mask into NGX DLSS Transformer
+        // Preset K/M can cause hard temporal rejection halos on backlit hair and blocky glass
+        // reflections; set `LARP_DLSS_REACTIVE=1` to opt in.
         static USE_REACTIVE: OnceLock<bool> = OnceLock::new();
         let use_reactive = *USE_REACTIVE.get_or_init(|| {
-            std::env::var("LARP_DLSS_REACTIVE").map_or(true, |v| {
+            std::env::var("LARP_DLSS_REACTIVE").is_ok_and(|v| {
                 let v = v.trim();
-                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
             })
         });
         let reactive_moved = if use_reactive
@@ -1456,6 +1458,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            if let Some((from, to)) = reactive_moved {
+                crate::barriers::title_transition(list, reactive as usize, u32::MAX, to, from);
+            }
             if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.

@@ -156,7 +156,48 @@ enum Console {
     SeriesS,
 }
 
+/// Declares Per-Monitor DPI Awareness v2 on Windows before any window, DXGI,
+/// or GDI call so 125%/150%/200% Windows display scaling never virtualizes the
+/// game window or crops captures to the top-left corner.
+#[cfg(windows)]
+fn enable_dpi_awareness() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const i8) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const i8) -> *const std::ffi::c_void;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    const PER_MONITOR_V2: isize = -4;
+    // PROCESS_PER_MONITOR_DPI_AWARE = 2
+    const PROCESS_PER_MONITOR_DPI_AWARE: i32 = 2;
+    type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> i32;
+    type SetProcessDpiAwarenessFn = unsafe extern "system" fn(i32) -> i32;
+    // SAFETY: dynamically queries standard Win10/11 DPI awareness APIs once at startup.
+    unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr());
+        if !user32.is_null() {
+            let proc = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr());
+            if !proc.is_null() {
+                let set_ctx: SetProcessDpiAwarenessContextFn = std::mem::transmute(proc);
+                if set_ctx(PER_MONITOR_V2) != 0 {
+                    return;
+                }
+            }
+        }
+        let shcore = LoadLibraryA(c"shcore.dll".as_ptr());
+        if !shcore.is_null() {
+            let proc = GetProcAddress(shcore, c"SetProcessDpiAwareness".as_ptr());
+            if !proc.is_null() {
+                let set_aware: SetProcessDpiAwarenessFn = std::mem::transmute(proc);
+                let _ = set_aware(PROCESS_PER_MONITOR_DPI_AWARE);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_dpi_awareness();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

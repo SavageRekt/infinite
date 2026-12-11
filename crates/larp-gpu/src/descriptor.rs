@@ -496,8 +496,8 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view, generation, and last frame it was created or resolved.
+    list: Vec<(View, u32, u64)>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -508,20 +508,26 @@ struct Views {
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
-    /// oldest is freed, so they cannot grow for the whole run.
+    /// oldest stale entry is freed, so they cannot grow for the whole run,
+    /// while recently-resolved `View::Placed` entries are given a second
+    /// chance so live geometry/material descriptors are never evicted.
     ownerless: std::collections::VecDeque<(u32, u32)>,
 }
+
+/// Frames a `View::Placed` table entry stays protected from ownerless
+/// eviction after its last creation or resolution (~30–60 s of play).
+const PLACED_LIVE_FRAMES: u64 = 1800;
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Kept for the run they grow by some 15,000 a
 /// second once the placed-view shapes are full (8.7 GB of table after
 /// 45 minutes, and the index besides); a descriptor names the view it was
-/// written with for a frame or a few, so the oldest of a million are long
-/// out of use. Darner's fix. `LARP_OWNERLESS_VIEWS=<n>` keeps `n` (0: all).
+/// written with for a frame or a few, while persistent placed views are
+/// protected via [`PLACED_LIVE_FRAMES`]. `LARP_OWNERLESS_VIEWS=<n>` keeps `n` (0: all).
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20)
+        std::env::var("LARP_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2 << 20)
     })
 }
 
@@ -787,44 +793,68 @@ impl Views {
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let now = crate::frame::current();
+        self.entry_kept_at(view, cap, now)
+    }
+
+    /// [`entry_kept`](Self::entry_kept) at frame `now`.
+    fn entry_kept_at(&mut self, view: View, cap: usize, now: u64) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let words = self.entry_made(view, now);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
+            // Bounded second-chance sweep: never evict a `View::Placed` that
+            // was resolved within `PLACED_LIVE_FRAMES` (protects persistent
+            // geometry/material/vehicle descriptors from disappearing mid-run).
+            let mut deferred = 0usize;
+            const MAX_DEFER: usize = 64;
+            while cap != 0 && self.ownerless.len() > cap && deferred < MAX_DEFER {
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
-                self.free_ownerless(i, generation);
+                if !self.free_ownerless_at(i, generation, now) {
+                    self.ownerless.push_back((i, generation));
+                    deferred += 1;
+                }
             }
         }
         words
     }
 
     /// Frees entry `i` if it still holds the view it had at `generation`
-    /// (it may have been freed and made again for another view since).
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
+    /// and is not a recently-used `View::Placed`. Returns `false` if the
+    /// entry is still live and should be re-queued.
+    fn free_ownerless_at(&mut self, i: u32, generation: u32, now: u64) -> bool {
+        let Some((view, current, last_frame)) = self.list.get(i as usize).cloned() else {
+            return true;
         };
         if current != generation || self.index.get(&view) != Some(&i) {
-            return;
+            return true;
+        }
+        if matches!(view, View::Placed(..)) && now.saturating_sub(last_frame) < PLACED_LIVE_FRAMES {
+            return false;
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        stage::forgot(i, generation);
+        true
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
+    fn entry_made(&mut self, view: View, now: u64) -> [u32; 2] {
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => {
+                self.list[i as usize].2 = now;
+                i
+            }
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].2 = now;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view.clone(), 1, now));
                         self.list.len() as u32 - 1
                     }
                 };
@@ -882,10 +912,10 @@ fn words_for(view: View) -> [u32; 2] {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let each = size_of::<(View, u32)>() as u64;
+    let each = size_of::<(View, u32, u64)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
+    for (view, _, _) in &views.list {
         match view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
@@ -1324,7 +1354,7 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (view, generation, _) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1352,9 +1382,14 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let (view, current, last_frame) = views.list.get_mut(i as usize)?;
+            if *current == generation {
+                *last_frame = crate::frame::current();
+                Some(view.clone())
+            } else {
+                None
+            }
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1778,3 +1813,40 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod ownerless_tests {
+    use super::*;
+
+    fn placed_view(addr: u64) -> View {
+        let mut desc = [0u32; 16];
+        desc[10] = addr as u32;
+        desc[11] = (addr >> 32) as u32;
+        View::Placed(false, [0; 14], desc)
+    }
+
+    #[test]
+    fn live_placed_view_survives_ownerless_cap_while_stale_evicts() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: 0,
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let live = placed_view(0x1000);
+        let [live_i, live_gen] = views.entry_kept_at(live.clone(), 2, 100);
+        let _ = views.entry_kept_at(View::Constant(0x2000, 256), 2, 100);
+        // Push a third ownerless entry at frame 200 (< PLACED_LIVE_FRAMES): `live` must survive,
+        // while the constant buffer entry is evicted.
+        let _ = views.entry_kept_at(View::Constant(0x3000, 256), 2, 200);
+        assert_eq!(views.list[live_i as usize].1, live_gen);
+        assert_eq!(views.index.get(&live), Some(&live_i));
+
+        // After PLACED_LIVE_FRAMES without use, `live` becomes stale and can be evicted.
+        let _ = views.entry_kept_at(View::Constant(0x4000, 256), 2, 100 + PLACED_LIVE_FRAMES + 10);
+        let _ = views.entry_kept_at(View::Constant(0x5000, 256), 2, 100 + PLACED_LIVE_FRAMES + 10);
+        assert_ne!(views.list[live_i as usize].1, live_gen);
+    }
+}
