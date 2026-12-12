@@ -4,9 +4,15 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
-## Features & Improvements (v0.8.3)
+## Features & Improvements (v0.9.0)
 
-- **Disappearing Geometry, DPI Scaling, RT BLAS & DLSS Fixes (`descriptor.rs`, `main.rs`, `dlss.rs`, `rt.rs`):**
+- **Native 60 FPS Performance Overhaul (Windows & Linux):**
+  - **11-pass DXIL bitcode optimizer (`larp-shader`):** Dominator-tree GVN, branch-fact propagation, loop-invariant hoisting, unsigned int-range narrowing, native f16/mesh-output passes, and wide raw SRV coalescing — plus 28 new/updated hand-optimized HLSL replacement shaders (including deferred lighting, volumetric froxel march, ped/prop/foliage, and cleaned RT shaders with debug atomics removed) while preserving Wine `single_return` for Linux/VKD3D-Proton.
+  - **Zero-syscall AVX2 `safecopy` & 64-way striped write-watch (`safecopy.rs`, `watch.rs`, `shadow/`):** 128-byte unrolled AVX2 in-place reads with VEH backstop, 64-way address-striped write-watch with 4 KiB sub-page dirty tracking, 2 MiB `cold_skip` unchanged-region bypass, 8-shard `heapfeed` + direct-write support, `placeline` spilled-shadow VRAM promotion, and `copy_stream` O(N) disjoint upload coalescing.
+  - **CPU, Threading, Sync & Frame Pacing (`console_insn.rs`, `placement.rs`, `fence.rs`, `frame.rs`, `drivercache.rs`):** Load-time `CLZERO` binary loop patcher, hybrid P/E-core & dual-CCD L3 pinning with 6C/12T priority clamping & EcoQoS opt-out, lock-free `SetEvent` + `WaitOnAddress` fence waits, hybrid spin-sleep frame pacing (`1.5 ms` spin margin), and O(log N) galloping NVIDIA DXCache working-set trimmer.
+  - **VRAM, DirectStorage & Audio (`texheap.rs`, `larp-deflate`, `bcpack.rs`, `xma.rs`, `larp-opus`, `dsp.rs`, `samplers.rs`):** D3D12MA 4 KiB small-texture alignment & allocation-info cache, NVIDIA 27-static-sampler priming (skipped on Wine), SIMD `libdeflate 1.27` zlib decompression, AVX2 BCPack texture decompression, O(1) `PacketCursor` XMA decoder, async `libopus 1.5.2` decoding, async FFT reverb, and fat LTO release builds.
+
+- **Disappearing Geometry, DPI Scaling, RT BLAS & DLSS Fixes (v0.8.3):**
   - **Fixed live persistent `View::Placed` descriptor eviction (`descriptor.rs`):** Added per-entry `last_frame` tracking updated on creation and resolution (`view_at`), second-chance live protection (`PLACED_LIVE_FRAMES = 1800`) so active vehicle body shells, furniture, props, and world geometry descriptors are never FIFO-evicted mid-session, `stage::forgot` notification on stale eviction, and a 2M default `ownerless_cap` (`LARP_OWNERLESS_VIEWS`).
   - **Fixed Windows DPI virtualization & 2/3 viewport capture cropping (`main.rs`):** Declared Per-Monitor DPI Awareness v2 (`SetProcessDpiAwarenessContext`) at process startup on Windows so 125%/150%/200% Windows display scaling renders crisp native pixels without DWM stretching or top-left capture black bars.
   - **Fixed DLSS reactive mask barrier leak & Transformer K/M halo artifacts (`dlss.rs`):** Fixed early-return resource-state transition leak when DLSS feature creation fails, and made raw FSR reactive-mask forwarding to `DLSS.Input.Bias.Current.Color.Mask` opt-in (`LARP_DLSS_REACTIVE=1`) to prevent hard temporal-rejection halos on backlit hair and blocky windshield reflections under DLSS Transformer Preset K/M.
@@ -48,16 +54,13 @@
 
 ## Credits
 
-Infinite stands on the shoulders of the major upstream projects and community contributors in this ecosystem:
-
-- **[LarpCity](https://github.com/larpcity/larp)** (`v1.3.0` & `v1.2.x` by `gamingwithhomie` and contributors — `dstorage` multi-handle reader pool, `mimalloc`, `ownedslab`, incremental `stage::sweep()`, fixed-function state dedup, `single_return` Wine pass, tiled shadow & SSR fixes, and crash fixes, GPL-3.0-or-later).
-- **Kicsizee** (`copyheaps` small host-copy packing for <10 GB AMD cards, `#3169`).
-- **TrinityForever15** (`LARP_OWNED_SLAB=0` test switch and RDNA2 research).
-- **GimzzyLarp** (`GimzzyLarp` V4.0.4 VRAM pre-warming, shadow/hair defaults, AMD crash guards, and world-load freeze research, GPL-3.0-or-later).
-- **[CNF](https://github.com/Oryx89/cnf)** by Oryx89 and contributors (original base, GPL-3.0-or-later).
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (GPL-3.0-or-later).
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only, reference for layer behavior).
-- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and contributors (GPL-3.0, mouse and keyboard bindings and hooks).
+- **[VODKA](https://github.com/skuza-oss/vodka)**
+- **[LarpCity](https://github.com/larpcity/larp)**
+- **GimzzyLarp**
+- **[CNF](https://github.com/Oryx89/cnf)**
+- **[VIctory](https://github.com/Marvisak/VIctory)**
+- **[XCL](https://github.com/ivall/xcl)**
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)**
 
 ## Building
 

@@ -12,6 +12,13 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// A host device for the checks. One is shared by every thread of a batch
+/// (`larp` `translate`): `ID3D12Device` is `Send` and `Sync` in the
+/// `windows` crate and D3D12 devices are free-threaded, pipeline and root
+/// signature creation included. The one thing the threads share beyond
+/// that is the debug layer's message queue, with `LARP_D3D12_DEBUG` only:
+/// `Host::explained` reads and clears it, so two compute pipelines
+/// refused at once can carry each other's messages, or none.
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -69,7 +76,6 @@ impl Host {
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            #[cfg(any(debug_assertions, feature = "diagnostics"))]
             if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()

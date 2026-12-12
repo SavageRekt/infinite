@@ -1144,17 +1144,31 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
+        static DEFLATE: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+            std::cell::RefCell::new(larp_deflate::Decompressor::new());
+    }
+    let out_len = out.len();
+    let mut scratch = [0u8; 1];
+    let dest = if out_len == 0 { &mut scratch[..] } else { out };
+    let res = DEFLATE.with_borrow_mut(|slot| {
+        slot.as_mut().map(|d| d.zlib(source, dest))
+    });
+    match res {
+        Some(Ok(written)) if written <= out_len => return Ok(written),
+        Some(Err(err)) => {
+            tracing::debug!(?err, "dstorage: libdeflate zlib stream");
+            return Err(INVALID_DATA);
+        }
+        Some(Ok(_)) => return Err(INVALID_DATA),
+        None => {}
+    }
+    // Fallback to zlib-rs if libdeflate failed to allocate.
+    thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
     INFLATE.with_borrow_mut(|state| {
         state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
             match state.decompress(

@@ -600,7 +600,6 @@ impl Synthetic {
             encoding: Encoding::Vop1,
             opcode: 0,
             words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
-            vgpr_base: (0, 0),
         }
     }
 
@@ -1043,7 +1042,7 @@ fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> Result<Range
             return Err("body: J before C in one block".into());
         }
     } else {
-        let mut work: Vec<usize> = p.blocks[c.0].exit.successors();
+        let mut work: Vec<usize> = p.blocks[c.0].exit.successors().to_vec();
         while let Some(b) = work.pop() {
             if b == c.0 {
                 return Err("body: a way back to C inside the body".into());
@@ -2922,7 +2921,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                     encoding: Encoding::Vop1,
                     opcode: 1,
                     words: vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
-                    vgpr_base: (0, 0),
                 },
                 // s_mov_b32 s<dst>, constant
                 (Some(Reg::S(dst)), Source::Const(_)) if dst < 106 => Instruction {
@@ -2930,7 +2928,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                     encoding: Encoding::Sop1,
                     opcode: 3,
                     words: vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
-                    vgpr_base: (0, 0),
                 },
                 _ => return Err("listed load destination"),
             };
@@ -2944,7 +2941,7 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
 
 /// An instruction we encode, checked to decode as `name`.
 fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, &'static str> {
-    let machine = Instruction { offset, encoding, opcode, words, vgpr_base: (0, 0) };
+    let machine = Instruction { offset, encoding, opcode, words };
     let inst = crate::ir::inst_of(machine, wave64, vgprs).map_err(|_| "an instruction the substitution encodes")?.ok_or("an instruction the substitution encodes")?;
     if inst.name() != name {
         return Err("an instruction the substitution encodes decodes otherwise");
@@ -3107,6 +3104,6 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
 
 /// One line about program `hash` in the log.
 pub(crate) fn note(hash: u64, what: &str) {
-    eprintln!("RT-HOST {hash:016x}: {what}");
+    println!("RT-HOST {hash:016x}: {what}");
 }
 
