@@ -527,6 +527,10 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Zero-GS rectangle vertex replacement (`crate::shader_replace::zero_gs_rect`):
+    /// `rect_list_gs` is omitted and each 3-vertex console rectangle is expanded
+    /// to 6 triangle-list vertices in `draw.rs` / `indirect.rs`.
+    pub(crate) rect_expand: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -816,6 +820,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                rect_expand: false,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -878,6 +883,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                rect_expand: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -888,10 +894,16 @@ impl HostPipeline {
 
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
-        // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
+        // shader made, unless a zero-GS vertex replacement expands each
+        // 3-vertex rectangle into 6 triangle-list vertices directly.
+        // Without either (refused here or by the host) the draws fall back
+        // on what `draw` does for rectangles.
+        let zero_gs_rect = g.topology.0 == RECTANGLES
+            && stages
+                .first()
+                .is_some_and(|&(s, _, _)| crate::shader_replace::zero_gs_rect(&s.hash));
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -914,9 +926,16 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: g.inputs.as_ptr(),
-                NumElements: g.inputs.len() as u32,
+            InputLayout: if zero_gs_rect {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: std::ptr::null(),
+                    NumElements: 0,
+                }
+            } else {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: g.inputs.as_ptr(),
+                    NumElements: g.inputs.len() as u32,
+                }
             },
             IBStripCutValue: g.strip_cut,
             // The console's rectangle and quad types draw as triangles on
@@ -941,7 +960,7 @@ impl HostPipeline {
                 &state,
             ),
             None => super::blobs::name(
-                "graphics",
+                if zero_gs_rect { "graphics zero-gs rectangles" } else { "graphics" },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
@@ -1004,9 +1023,10 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
+            slots: if zero_gs_rect { 0 } else { g.slots() },
+            inputs: if zero_gs_rect { Vec::new() } else { g.elements() },
             rects: rect_gs.is_some(),
+            rect_expand: zero_gs_rect,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),

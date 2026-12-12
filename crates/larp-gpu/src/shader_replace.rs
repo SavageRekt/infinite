@@ -163,6 +163,30 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Vertex replacements that expand 3-vertex console rectangles (`TOPO(19)`)
+/// into 6 triangle-list vertices directly in the vertex shader without
+/// `rect_list_gs` (`shaders/replace/tiled_light_rect.hlsli`,
+/// `shaders/replace/e732a8b4bea4c0dd.vertex.hlsl`).
+const ZERO_GS_RECT_HASHES: &[&str] = &[
+    "1d7b30217b395cd8",
+    "23f70fe3863757dc",
+    "25ebc92075b62822",
+    "72c739b61097456d",
+    "e732a8b4bea4c0dd",
+];
+
+/// Zero-GS rectangle vertex replacements currently active (applied to a shader).
+static ZERO_GS_RECTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_zero_gs_rect(hash: &str, stage: &str) {
+    if stage == "vertex" && ZERO_GS_RECT_HASHES.contains(&hash) {
+        let mut list = ZERO_GS_RECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.iter().any(|h| h == hash) {
+            list.push(hash.to_owned());
+        }
+    }
+}
+
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
 ///   group in x (`USER_GROUP_BASE`), which a dispatch in parts sets;
@@ -651,6 +675,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
+    note_zero_gs_rect(hash, stage);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if !heap.iter().any(|h| h == hash) {
@@ -793,6 +818,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     }
     host.user_data.sort_by_key(|u| u.index);
     WITHOUT.fetch_add(1, Relaxed);
+    note_zero_gs_rect(hash, stage);
     tracing::debug!(
         hash,
         stage,
@@ -808,6 +834,12 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
     HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Whether the replacement in use for vertex program `hash` expands 3-vertex
+/// console rectangles into 6 triangle-list vertices without `rect_list_gs`.
+pub fn zero_gs_rect(hash: &str) -> bool {
+    ZERO_GS_RECTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
 }
 
 /// Programs replaced, files refused and files for programs that do not

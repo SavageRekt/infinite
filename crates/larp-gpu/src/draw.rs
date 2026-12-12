@@ -2329,7 +2329,7 @@ impl State {
         }
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
             // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+            Some(v) if v.rects == p.rects && v.rect_expand == p.rect_expand && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
@@ -6178,17 +6178,23 @@ impl State {
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        // vertices as they are; a zero-GS rectangle replacement expands each
+        // 3-vertex rectangle to 6 triangle-list vertices directly in the VS;
+        // any other rectangle pipeline expands vertex buffers on the CPU.
+        let rect_expand = self.topology == RECTANGLES && self.expands_rects();
+        let rects = self.topology == RECTANGLES && !self.completes_rects() && !rect_expand;
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
         if ran {
-            // Rectangles were expanded into their own vertex buffers.
+            // Rectangles were expanded into their own vertex buffers, or
+            // expanded 3 -> 6 vertices by a zero-GS vertex shader.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
+            } else if rect_expand {
+                (vertices / 3 * 6, first / 3 * 6)
             } else {
                 (vertices, first)
             };
@@ -6247,6 +6253,13 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// Whether the bound pipeline uses a zero-GS rectangle vertex replacement
+    /// (`HostPipeline::rect_expand`), expanding 3-vertex rectangles into 6
+    /// triangle-list vertices without a geometry stage or CPU vertex expansion.
+    fn expands_rects(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rect_expand)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -6455,7 +6468,9 @@ impl State {
         // shortcut: in a pipeline without that stage, a rectangle with no
         // per-vertex inputs is drawn as its first triangle (three vertices,
         // half of it), and one with vertex buffers is not drawn.
+        let rect_expand = p.rect_expand && kind == DRAW && self.topology == RECTANGLES;
         let made_rects = !p.rects
+            && !rect_expand
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
@@ -6464,7 +6479,7 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                (self.topology != RECTANGLES || made_rects || p.rects || rect_expand) && !p.compute && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -6532,9 +6547,16 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !rect_expand;
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if rect_expand {
+                crate::indirect::expand_rects_draw(
+                    list,
+                    (&args.buffer, offset),
+                    counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    (kind, stride, max),
+                )
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -6586,8 +6608,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || rect_expand {
+                    Err("rewritten into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
@@ -6626,7 +6648,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() || rect_expand { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

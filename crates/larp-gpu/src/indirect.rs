@@ -49,7 +49,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: expand 3-vertex rectangle draws into 6
+    // triangle-list vertices (zero-GS rectangle vertex replacements),
+    // without charging the list budget.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -96,6 +98,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    bool expand_rects = (has_count & 16u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -117,10 +120,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        uint count = min(want.x, 1u << 24);
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
+        if (expand_rects) {
+            // Zero-GS rectangle draw: 3 vertices per rectangle -> 6 triangle-list vertices.
+            // Like other unclamped indirect draws, this does not charge the list budget.
+            uint count = (min(want.x, 1u << 24) / 3u) * 6u;
+            cost = 0;
+            draw_counts = uint2(count, want.y);
+        } else {
+            uint count = min(want.x, 1u << 24);
+            uint instances = min(want.y, (1u << 26) / max(count, 1u));
+            cost = count * instances;
+            draw_counts = uint2(count, instances);
+        }
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
@@ -222,7 +233,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
-        for (uint off = 2u; off < stride_words; off += 1u) {
+        uint start_vert = src_args[src_at + 2u];
+        if (expand_rects) {
+            start_vert = (start_vert / 3u) * 6u;
+        }
+        dst_args[dst_at + 2u] = start_vert;
+        for (uint off = 3u; off < stride_words; off += 1u) {
             dst_args[dst_at + off] = src_args[src_at + off];
         }
     } else {
@@ -406,8 +422,24 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Records, in `list`, the non-destructive expansion of indirect rectangle draw
+/// records (`kind == 0`, 3 vertices per rectangle -> 6 triangle-list vertices)
+/// for zero-GS rectangle vertex replacements into a device-local scratch buffer.
+pub(crate) fn expand_rects_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, EXPAND_RECTS).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+const EXPAND_RECTS: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;

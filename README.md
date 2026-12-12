@@ -4,6 +4,12 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
+## Features & Improvements (v0.9.1)
+
+- **Zero-GS Rectangle Vertex Shader Replacement Support (`draw.rs`, `indirect.rs`, `pipeline/host.rs`, `shader_replace.rs`):**
+  - Added native `rect_expand` pipeline support for zero-GS rectangle replacement vertex shaders (`1d7b30217b395cd8`, `23f70fe3863757dc`, `25ebc92075b62822`, `72c739b61097456d`, `e732a8b4bea4c0dd`), expanding 3-vertex console rectangles (`TOPO(19)`) directly to 6 triangle-list vertices in the vertex shader without synthesizing `rect_list_gs` or expanding vertex buffers on the CPU.
+  - Added non-destructive GPU indirect draw argument expansion (`indirect::expand_rects_draw`) for zero-GS rectangle indirect draws, scaling vertex count and `StartVertexLocation` from 3-vertex rectangles to 6-vertex triangles without charging the indirect list budget.
+
 ## Features & Improvements (v0.9.0)
 
 - **Native 60 FPS Performance Overhaul (Windows & Linux):**
