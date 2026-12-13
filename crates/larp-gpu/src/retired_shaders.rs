@@ -27,4 +27,10 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+    // Final full-screen post-process (bloom + local exposure + 3D LUT tonemap):
+    // constant-row user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix and
+    // raw log2() / unguarded bloom composite can blow out bright doorway lights.
+    // Runs 1 fullscreen triangle/frame (<0.05 ms), so the translated console shader
+    // preserves 1:1 Xbox Series X post-processing with negligible cost.
+    "7c649c422f6208e4.pixel",
 ];

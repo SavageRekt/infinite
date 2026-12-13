@@ -300,7 +300,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -397,13 +397,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some(result) = result else {
+            // If FSR skipped due to missing depth/vectors, still write a clean bilinear
+            // upscale from colour -> output so the output never freezes or smears.
+            if let (Some(color), Some(out)) = (host[0], host[OUTPUT]) {
+                crate::sharpen::fallback_blit(list, state, color, out, title.render, title.upscale);
+            }
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
+            if let (Some(color), Some(out)) = (host[0], host[OUTPUT]) {
+                crate::sharpen::fallback_blit(list, state, color, out, title.render, title.upscale);
+            }
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);

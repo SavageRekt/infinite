@@ -384,8 +384,13 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
-    // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    // Native DLAA uses the exact output rectangle on standard display modes
+    // (8-pixel-aligned modes like 1920x1080/2560x1440/3840x2160 plus 1680x1050),
+    // while odd windowed sizes such as 2560x1412 snap to 16-pixel tiles.
+    let exact_dlaa = backend == DLSS
+        && scale == 1.0
+        && ((width % 8 == 0 && height % 8 == 0) || matches!((width, height), (1680, 1050)));
+    let unit = if exact_dlaa { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -1612,11 +1617,6 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
 
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
-}
-
-/// As [`output`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
@@ -1651,6 +1651,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let reactive = resource(0xD8);
+    let reactive_state: u32 = read(desc, 0xD8 + 0x28);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1733,6 +1734,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 reset,
             };
             if crate::xess::dispatch(xess, list, state, &asked).is_err() {
+                if let (Some(c), Some(o)) = (input_resource(list, color), output_resource(list, out)) {
+                    crate::sharpen::fallback_blit(list, state, c, o, render, upscale);
+                }
                 return;
             }
             code = FFX_OK;
@@ -1769,7 +1773,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let (title_color, title_depth, title_vectors, title_reactive, title_out) = (color, depth, vectors, reactive, out);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
@@ -1778,7 +1782,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let out_res = output_resource(list, title_out).cloned();
+        let found = (
+            color_res.as_ref().map(Interface::as_raw),
+            input(list, depth),
+            input(list, vectors),
+            out_res.as_ref().map(Interface::as_raw),
+        );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1792,10 +1802,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                      output keeps what it had (said once; counted)"
                 );
             }
+            if let (Some(c), Some(o)) = (color_res.as_ref(), out_res.as_ref()) {
+                crate::sharpen::fallback_blit(list, state, c, o, render, upscale);
+            }
             return;
         };
         let exposure = input(list, exposure);
-        let reactive = input(list, reactive);
+        // Optional: forward the title's raw FSR reactive mask into DLSS SR (`LARP_DLSS_REACTIVE=1`).
+        // Off by default because FSR's unscaled reactive mask causes bright white halos on backlit
+        // hair and blocky glass reflections under DLSS Transformer Preset K/M. When enabled, transition
+        // it cleanly from its title write state into NON_PIXEL_SHADER_RESOURCE and back.
+        static USE_REACTIVE: OnceLock<bool> = OnceLock::new();
+        let use_reactive = *USE_REACTIVE.get_or_init(|| {
+            std::env::var("LARP_DLSS_REACTIVE").is_ok_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            })
+        });
+        let reactive_moved = if use_reactive
+            && !title_reactive.is_null()
+            && crate::resource::host_side(title_reactive).is_some()
+            && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
+        {
+            let from = crate::fsr::legacy_state(reactive_state);
+            let to = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            crate::barriers::title_transition(list, title_reactive as usize, u32::MAX, from, to);
+            Some((from, to))
+        } else {
+            None
+        };
+        let reactive = if use_reactive { input(list, title_reactive) } else { None };
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1885,35 +1921,43 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::release_guides();
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
-            let Some(feature) = feature else {
-                if made {
-                    state.after_foreign(list);
+            if let Some(feature) = feature {
+                let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                crate::cardzones::own(list, "layer: DLSS upscale");
+                let sr_reset = reset || crate::rr::switching(false);
+                let (result, sr_reset) = {
+                    let _held = lock();
+                    let sr_reset = feature.needs_reset(dispatch, sr_reset);
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+                    // SAFETY: an open host list, a live feature and its map.
+                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    feature.evaluated(dispatch, result);
+                    (result, sr_reset)
+                };
+                state.after_foreign(list);
+                list.hold(Box::new(feature));
+                if succeeded(result) {
+                    crate::rr::took(false);
+                    EVALUATED.fetch_add(1, Relaxed);
+                    RESETS.fetch_add(u64::from(sr_reset), Relaxed);
+                    code = FFX_OK;
+                } else {
+                    once_failed("evaluating", result);
                 }
-                return;
-            };
-            let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-            crate::cardzones::own(list, "layer: DLSS upscale");
-            let sr_reset = reset || crate::rr::switching(false);
-            let (result, sr_reset) = {
-                let _held = lock();
-                let sr_reset = feature.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-                // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.evaluated(dispatch, result);
-                (result, sr_reset)
-            };
-            state.after_foreign(list);
-            list.hold(Box::new(feature));
-            if succeeded(result) {
-                crate::rr::took(false);
-                EVALUATED.fetch_add(1, Relaxed);
-                RESETS.fetch_add(u64::from(sr_reset), Relaxed);
-                code = FFX_OK;
-            } else {
-                once_failed("evaluating", result);
+            } else if made {
+                state.after_foreign(list);
             }
+        }
+
+        if let Some((from, to)) = reactive_moved {
+            crate::barriers::title_transition(list, title_reactive as usize, u32::MAX, to, from);
+        }
+
+        if code != FFX_OK
+            && let (Some(c), Some(o)) = (color_res.as_ref(), out_res.as_ref())
+        {
+            crate::sharpen::fallback_blit(list, state, c, o, render, upscale);
         }
 
         if code == FFX_OK {
@@ -2047,6 +2091,9 @@ mod tests {
             }
             assert_eq!(scaled_size(width, height, 1.0, DLSS), (width, height));
         }
+        // Maximized windowed 1440p (2560x1412, not 8-pixel aligned) snaps to 16-pixel tiles.
+        assert_eq!(scaled_size(2560, 1412, 1.0, DLSS), (2560, 1408));
+        assert_eq!(scaled_size(2560, 1412, 0.58, DLSS), (1488, 816));
     }
 
     #[test]

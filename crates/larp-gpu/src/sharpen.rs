@@ -287,8 +287,49 @@ fn source(mode: Mode, hdr: bool) -> String {
     )
 }
 
+const BLIT_SHADER_BODY: &str = r#"
+cbuffer BlitParams : register(b0) {
+    uint g_src_w;
+    uint g_src_h;
+    uint g_dst_w;
+    uint g_dst_h;
+};
+
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+float3 sanitize_blit(float3 c) {
+    return float3(
+        (c.r > 0.0 && c.r < 65000.0) ? c.r : ((c.r >= 65000.0) ? 65000.0 : 0.0),
+        (c.g > 0.0 && c.g < 65000.0) ? c.g : ((c.g >= 65000.0) ? 65000.0 : 0.0),
+        (c.b > 0.0 && c.b < 65000.0) ? c.b : ((c.b >= 65000.0) ? 65000.0 : 0.0)
+    );
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_dst_w || tid.y >= g_dst_h || g_src_w == 0 || g_src_h == 0) {
+        return;
+    }
+    float2 uv = (float2(tid.xy) + 0.5) / float2((float)g_dst_w, (float)g_dst_h);
+    float2 sc = uv * float2((float)g_src_w, (float)g_src_h) - 0.5;
+    int2 p0 = clamp(int2(floor(sc)), int2(0, 0), int2((int)g_src_w - 1, (int)g_src_h - 1));
+    int2 p1 = clamp(p0 + int2(1, 1), int2(0, 0), int2((int)g_src_w - 1, (int)g_src_h - 1));
+    float2 f = saturate(sc - floor(sc));
+    float4 c00 = g_src.Load(int3(p0.x, p0.y, 0));
+    float4 c10 = g_src.Load(int3(p1.x, p0.y, 0));
+    float4 c01 = g_src.Load(int3(p0.x, p1.y, 0));
+    float4 c11 = g_src.Load(int3(p1.x, p1.y, 0));
+    float4 top = lerp(c00, c10, f.x);
+    float4 bot = lerp(c01, c11, f.x);
+    float4 res = lerp(top, bot, f.y);
+    g_dst[tid.xy] = float4(sanitize_blit(res.rgb), isfinite(res.a) ? res.a : 1.0);
+}
+"#;
+
 /// What the pass records with: the heap of its views, the root signature,
-/// pipelines for `(RCAS|CAS) x (SDR|HDR)`, and our scratch texture.
+/// pipelines for `(RCAS|CAS) x (SDR|HDR)`, a bilinear fallback blit pipeline,
+/// and our scratch texture.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -297,6 +338,7 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
+    blit_pipeline: OnceLock<Option<ID3D12PipelineState>>,
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -365,9 +407,34 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()],
+                blit_pipeline: OnceLock::new(),
                 copy: Mutex::new(None),
             })
         }
+    }
+
+    /// The bilinear fallback blit pipeline (used if an upscaler dispatch fails
+    /// or skips so the output texture never retains stale smeared frames).
+    fn blit(&self, device: &ID3D12Device) -> Option<&ID3D12PipelineState> {
+        self.blit_pipeline
+            .get_or_init(|| {
+                use windows::core::s;
+                let code = crate::host::compile(BLIT_SHADER_BODY, s!("main"), s!("cs_5_1")).ok()?;
+                // SAFETY: live root signature and compiled bytecode.
+                unsafe {
+                    device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&self.root),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: code.as_ptr().cast(),
+                                BytecodeLength: code.len(),
+                            },
+                            ..Default::default()
+                        })
+                        .ok()
+                }
+            })
+            .as_ref()
     }
 
     /// The pipeline for `(mode, hdr)`.
@@ -561,6 +628,70 @@ pub(crate) fn record_from(
     PASSES.fetch_add(1, Relaxed);
 }
 
+/// Safe bilinear upscaling fallback from `src[0..render]` (already readable as
+/// SRV) into `dst[0..upscale]` (already writable as UAV). Called only when
+/// DLSS, FSR, or XeSS fails or skips a frame so `dst` never shows stale or
+/// half-screen smeared memory from earlier frames.
+pub(crate) fn fallback_blit(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    src: &ID3D12Resource,
+    dst: &ID3D12Resource,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) {
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    let Some(pipeline) = pass.blit(&host.device) else { return };
+    // SAFETY: live resources.
+    let (src_desc, dst_desc) = unsafe { (src.GetDesc(), dst.GetDesc()) };
+    if src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !usable(&host.device, dst_desc.Format)
+    {
+        return;
+    }
+    let src_w = render[0].min(src_desc.Width as u32);
+    let src_h = render[1].min(src_desc.Height);
+    let dst_w = upscale[0].min(dst_desc.Width as u32);
+    let dst_h = upscale[1].min(dst_desc.Height);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let params = [src_w, src_h, dst_w, dst_h];
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: src_desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: dst_desc.Format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    crate::cardzones::own(list, "layer: upscaler fallback bilinear blit");
+    let l = &list.list;
+    // SAFETY: open host list, valid descriptors in our heap, live src (SRV) and dst (UAV).
+    unsafe {
+        host.device.CreateShaderResourceView(src, Some(&read), cpu(0));
+        host.device.CreateUnorderedAccessView(dst, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(pipeline);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, params.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(dst_w.div_ceil(GROUP_DIM), dst_h.div_ceil(GROUP_DIM), 1);
+    }
+    list.keep(src);
+    list.keep(dst);
+    state.after_foreign(list);
+}
+
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
     if strength() <= 0.0 {
@@ -612,6 +743,9 @@ mod tests {
                 assert!(bytecode.len() > 64, "{} (hdr={hdr}) bytecode unexpectedly tiny", filter.label());
             }
         }
+        let blit = crate::host::compile(BLIT_SHADER_BODY, s!("main"), s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("fallback blit shader failed to compile: {e}"));
+        assert!(blit.len() > 64, "fallback blit bytecode unexpectedly tiny");
     }
 
     #[test]
