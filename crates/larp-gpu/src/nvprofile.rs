@@ -53,9 +53,13 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set.
+/// The setting and the bit of its value that is set (1 GiB shader heap).
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+/// NVIDIA Driver Shader Cache Max Size (in MB; 10 GB = 10240 MB) so the driver
+/// does not map an unbounded 16+ GB DXCache file into RAM on startup.
+const SHADER_CACHE_SIZE_SETTING: u32 = 0x0019_BB68;
+const SHADER_CACHE_10GB_MB: u32 = 10240;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -321,7 +325,31 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session, the profile and the setting.
         ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
     }
-    if added || now != before {
+    let mut cache_changed = false;
+    {
+        let mut cache_setting = zeroed::<Setting>();
+        cache_setting.version = crate::reflex::version::<Setting>();
+        let cstatus =
+            unsafe { (api.get_setting)(session.handle, profile, SHADER_CACHE_SIZE_SETTING, &mut *cache_setting) };
+        let needs_cache_cap = match cstatus {
+            // Only apply 10 GB cap if unset or unlimited (0xFFFFFFFF) or larger than 10 GB.
+            SETTING_NOT_FOUND => true,
+            0 if cache_setting.kind == 0 => {
+                cache_setting.current.dword == 0 || cache_setting.current.dword > SHADER_CACHE_10GB_MB
+            }
+            _ => false,
+        };
+        if needs_cache_cap {
+            let mut cs = zeroed::<Setting>();
+            cs.version = crate::reflex::version::<Setting>();
+            cs.id = SHADER_CACHE_SIZE_SETTING;
+            cs.current.dword = SHADER_CACHE_10GB_MB;
+            if unsafe { (api.set_setting)(session.handle, profile, &mut *cs) } == 0 {
+                cache_changed = true;
+            }
+        }
+    }
+    if added || now != before || cache_changed {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }

@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -24,16 +25,17 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
-mod cullfirst;
-mod drivercache;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -42,6 +44,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -53,13 +56,17 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
-mod copyheaps;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -73,23 +80,24 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
-pub use host::apply_dark_titlebar_raw;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
-mod ownedslab;
 pub mod overlay;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -98,9 +106,11 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -116,7 +126,6 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
-mod perf_flags;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -134,16 +143,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub(crate) fn enabled_by_default(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|value| {
-        let value = value.trim();
-        value == "0" || value.eq_ignore_ascii_case("off")
-    })
-}
-
 pub use host::{
-    alt_enter, cursor_free, on_background_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, on_window_input, set_frame_threads, window_input,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -212,3 +215,10 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

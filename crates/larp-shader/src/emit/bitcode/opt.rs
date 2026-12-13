@@ -617,7 +617,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -687,6 +687,7 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    changed |= self.branch_on_plain_conditions();
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -4803,6 +4804,40 @@ impl Module {
         }
     }
 
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` is `br c, b, a`. One
+    /// instruction less where nothing else reads the negation.
+    ///
+    /// It is also the only form measured to hold on AMD's compiler (an RX
+    /// 7800 XT, driver of December 2026): the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the
+    /// facts of its early exit had made a `select c, exit, true` the plain
+    /// negation, and the scene lost its direct sunlight. The two forms compute
+    /// the same for every input, so the host's compiler is what tells them
+    /// apart. From iceboerg00/larp-amd 5414ec2 (amd-4.7).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Simplifies the CFG in place by folding identical-target conditional
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
@@ -5985,6 +6020,20 @@ impl Module {
                 }
                 if self.is_host_table_read(idx) {
                     return in_header;
+                }
+                // A constant read through a handle the program picks from the
+                // view heap only runs where the slot holds a constant view: the
+                // scalar load reads the host's table of strides first and reads
+                // the slot as raw bytes where it holds a buffer view. Moved out
+                // of that branch, the read takes a buffer view's descriptor for
+                // a constant view's, and the card fetches from an address that
+                // no allocation owns. A read of a bound constant view has no
+                // such guard and may move.
+                if short.starts_with("cbufferLoadLegacy") {
+                    return in_header
+                        || args
+                            .get(1)
+                            .is_some_and(|&h| self.singleton_binding(h).is_some());
                 }
                 true
             }
@@ -10320,6 +10369,59 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn branch_on_negated_condition_swaps_targets() {
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            x,
+            y,
+            c,
+            then,
+            other,
+            ..
+        } = diamond();
+        m.call(then, writes, vec![x, x]);
+        m.call(other, writes, vec![y, y]);
+        let i1t = m.int(1);
+        let one = m.int_const(i1t, 1);
+
+        // Single negation: br (xor c, true), then, other -> br c, other, then.
+        let not_c = m.bin(b, Bin::Xor, c, one);
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+        assert!(!m.branch_on_plain_conditions());
+
+        // Stacked negation: br (xor (xor c, true), true), then, other -> br c, then, other.
+        let not_not_c = m.bin(b, Bin::Xor, one, not_c);
+        m.blocks[b].term = Some(Term::CondBr(not_not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == then && f == other
+        ));
+
+        // Identical targets (t == f) are skipped.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, then));
+        assert!(!m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == not_c && t == then && f == then
+        ));
+
+        // End-to-end under FOLD | DEAD: branch uses plain `c` with swapped targets.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        m.optimise(FOLD | DEAD);
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+        m.write();
+    }
+
+    #[test]
     fn a_read_is_reused_within_its_block_until_a_store() {
         let Diamond {
             k:
@@ -10746,6 +10848,109 @@ mod pr3145_tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
             .count();
         assert_eq!(hdr_loads, 1);
+    }
+
+    #[test]
+    fn a_constant_read_from_a_heap_slot_stays_in_its_branch_of_a_loop() {
+        let Kit {
+            mut m,
+            b: pre,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let cb_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cb_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let gid_ty = m.func_ty(i32t, vec![i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let four = m.i32(4);
+        let cbv_kind = m.i8(2);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, cbv_kind]);
+        let thirteen = m.i32(13);
+        let size = m.i32(0x1_0000);
+        let props = m.aggregate(props_ty, &[thirteen, size]);
+        let op_create = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let f_false = m.bool(false);
+
+        let hdr = m.new_block();
+        let arm = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let slot = m.call(pre, gid_fn, vec![zero]);
+        let raw_heap = m.call(pre, create_heap, vec![op_heap, slot, f_false, f_false]);
+        let heap = m.call(pre, annotate, vec![op_ann, raw_heap, props]);
+        let raw_bound = m.call(pre, create, vec![op_create, bind, zero, f_false]);
+        let bound = m.call(pre, annotate, vec![op_ann, raw_bound, props]);
+        m.terminate(pre, Term::Br(hdr));
+
+        let iv = m.phi(hdr, i32t);
+        let constant_view = m.cmp(hdr, pred::EQ, slot, zero);
+        m.terminate(hdr, Term::CondBr(constant_view, arm, latch));
+
+        let from_heap = m.call(arm, cbuffer, vec![op_cb, heap, zero]);
+        let from_bound = m.call(arm, cbuffer, vec![op_cb, bound, zero]);
+        m.call(arm, writes, vec![from_heap, from_bound]);
+        m.terminate(arm, Term::Br(latch));
+
+        let next_iv = m.bin(latch, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next_iv, latch)]);
+        let more = m.cmp(latch, pred::IULT, next_iv, four);
+        m.terminate(latch, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let reads_in = |b: usize| -> Vec<V> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32")
+                })
+                .map(|&id| V::Inst(id))
+                .collect()
+        };
+        assert_eq!(
+            reads_in(arm),
+            vec![from_heap],
+            "the heap slot's constant read stays behind its check"
+        );
+        assert_eq!(
+            reads_in(pre),
+            vec![from_bound],
+            "the bound constant view's read leaves the loop"
+        );
     }
 
     #[test]

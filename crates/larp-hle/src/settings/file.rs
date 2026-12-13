@@ -5,6 +5,8 @@
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -37,8 +39,11 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
-        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
             lines: text.lines().map(str::to_owned).collect(),
         }
     }
@@ -100,8 +105,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -146,13 +152,14 @@ pub(super) fn when(when: When) -> String {
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
-        "; Infinite settings for this title: graphics settings and Infinite runner options.
+        "; The compatibility layer's settings for this title: the title's graphics settings, which the
+; console build has no menu for, and the layer's own options.
 ;
-; `default` leaves the title's own value (or Infinite's default): with every key at
-; default this file changes nothing. The F10 menu shows the same options and writes
-; each change here at once, keeping these comments. An environment variable that sets
-; the same thing (each option's comment names it) wins over this file. Unknown keys and
-; values not listed are reported in the log and ignored.
+; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
+; default this file changes nothing. The menu over the game (F10) shows the same options and writes
+; each change here at once, keeping these comments. An environment variable that sets the same thing
+; (each option's comment names it) wins over this file. Unknown keys and values not listed are
+; reported in the log and ignored.
 ",
     );
     for page in [Page::Picture, Page::Untested] {
@@ -165,7 +172,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch()) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));

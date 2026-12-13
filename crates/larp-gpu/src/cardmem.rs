@@ -86,6 +86,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -173,12 +174,7 @@ fn refresh_look(l: &mut Look) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
+    l.figures = fresh_figures();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -186,6 +182,16 @@ fn refresh_look(l: &mut Look) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// Sample after a large allocation without resetting this frame's placement accounting.
+pub(crate) fn fresh_figures() -> Option<Figures> {
+    let asked = ASKED.load(Relaxed);
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+        budget: if asked == 0 { system } else { system.min(asked) },
+        system,
+        used,
+    })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -437,7 +443,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
-    let [moved, moved_bytes, dropped, no_room] = [0u64; 4];
+    let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
         .largest(crate::hostmem::Place::Card)
@@ -542,7 +548,7 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 /// Whether Ray Reconstruction or frame generation is on, so takes card
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::dlssfg::generated_each() > 0
+    crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
 fn placement_room() -> u64 {
@@ -581,30 +587,6 @@ pub(crate) fn tight_budget() -> bool {
         Some(&tight) => tight,
         None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
-}
-
-/// Whether the small host copies are packed into heaps they share
-/// (`crate::copyheaps`): on an AMD card whose budget is under [`SHARE_UNDER`],
-/// on Windows, where a committed buffer of 64 KiB takes 256 KiB (#3169).
-/// `LARP_PACK_COPIES=1` or `0` overrides the rule.
-pub(crate) fn pack_copies() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_CARD.get() {
-        Some(&pack) => pack,
-        None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| packs_on(crate::host::is_amd(), crate::host::on_wine(), f.budget))
-        }),
-    })
-}
-
-fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -661,7 +643,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
-        let [moved, moved_bytes, dropped, no_room] = [0u64; 4];
+        let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
             "; the streamed textures' heaps: {blocks} blocks ({} MB pooled, {} MB of them taken), {} MB in heaps of one \
              texture; compacted since the start: {moved} textures moved ({} MB), {dropped} kept ones dropped from \

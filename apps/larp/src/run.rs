@@ -28,7 +28,6 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
-    larp_hle::modules::d3d12x::set_early_pipelines(larp_game::early_pipelines::keys(&hash));
 
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -120,13 +119,141 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
+    // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
+    struct SleepInhibitGuard;
+    impl Drop for SleepInhibitGuard {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            // SAFETY: resets this thread's execution-state request on exit.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+    let _sleep_guard = {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        // SAFETY: Win32 kernel32 call with valid documented flags.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+        SleepInhibitGuard
+    };
+    // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
+    //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
+    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    {
+        use larp_game::prompts::Style;
+        use larp_hle::modules::gameinput::mnk::{self, PromptMode};
+        let env_style = std::env::var("LARP_PROMPTS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        enum SelectedPrompts {
+            Auto,
+            Fixed(Style),
+            Off,
+        }
+        let selected = match env_style.as_deref() {
+            Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
+            Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
+            Some("auto") => SelectedPrompts::Auto,
+            _ => match mnk::prompt_mode() {
+                PromptMode::Auto => SelectedPrompts::Auto,
+                PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
+                PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+                PromptMode::Xbox => SelectedPrompts::Off,
+            },
+        };
+        if mnk::enabled() {
+            larp_game::prompts::use_bound_keys(mnk::bound_keys());
+        }
+        if let Some(b) = larp_game::identify(&hash) {
+            match selected {
+                SelectedPrompts::Auto => {
+                    let at_start = if larp_hle::modules::gameinput::playstation::connected() {
+                        Some(Style::PlayStation)
+                    } else if larp_hle::modules::gameinput::xinput_connected() {
+                        None
+                    } else if mnk::enabled() {
+                        Some(Style::KeyCaps)
+                    } else {
+                        None
+                    };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
+                        use larp_hle::modules::gameinput::LastInput;
+                        match larp_hle::modules::gameinput::last_input() {
+                            None => at_start,
+                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::Pad) => None,
+                        }
+                    });
+                    // SAFETY: image is mapped and no title threads run yet.
+                    match unsafe {
+                        larp_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            vec![Style::KeyCaps, Style::PlayStation],
+                            pick,
+                        )
+                    } {
+                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Err(refused) => println!("prompts        live auto: {refused}"),
+                    }
+                }
+                SelectedPrompts::Fixed(style) => {
+                    let label = match style {
+                        Style::PlayStation => "PlayStation symbols",
+                        Style::KeyCaps => "Keyboard key caps",
+                    };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                    // SAFETY: image is mapped and no title threads run yet.
+                    match unsafe {
+                        larp_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
+                    } {
+                        Ok(()) => println!("prompts        {label}: hook placed"),
+                        Err(refused) => println!("prompts        {label}: {refused}"),
+                    }
+                }
+                SelectedPrompts::Off => {}
+            }
+        }
+    }
+    // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
+    // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
+    // the title before it runs, and their release when `run` returns.
+    larp_hle::modules::gameinput::install_dualsense_triggers();
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::modules::kernel::save_pipelines_on_console_close();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
@@ -136,28 +263,37 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
+    // SAFETY: the image matches the original hash and the title has not started.
+    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
+    // SAFETY: this is the mapped image for this hash, before the title runs.
+    unsafe { crate::hooks::range_allocator(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
-    // SAFETY: the mapped image, before any title thread runs.
-    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    larp_hle::vehicle::install_for(&hash, image.base());
+    larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    let rr_at_start = dlss(&hash, &image)?;
+    apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    crate::hooks::range_allocator(&hash, image.base());
-    crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
+    crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -181,6 +317,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A direct entry-point return bypasses the CRT exit hook. Drain before
+    // the loader's atexit handler ends the other threads.
+    larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
 }
@@ -231,19 +370,23 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX and AMD's runtime on the host device); each of
 /// the two missing is said, and with neither the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     use larp_hle::dlss;
+    let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
-        return Ok(());
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_fallback(image.base(), &mode);
+        }
+        return Ok(false);
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+    let Some(mode) = mode else {
         not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
+        return Ok(false);
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -253,11 +396,15 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(());
+        return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -270,8 +417,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
-        return Ok(());
+        crate::hooks::upscaler_fallback(image.base(), &mode);
+        not_used("none of DLSS, FSR and XeSS is there");
+        return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -280,7 +428,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
+    if hooked {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: DLSS's where Streamline is set up,
@@ -289,7 +438,40 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             println!("dlss           {line}");
         }
     }
-    Ok(())
+    Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
+}
+
+fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
+    let setting = setting.trim();
+    // Keep the title's reflection & shadow denoisers intact by default even
+    // when Ray Reconstruction is active: disabling the reflection spatial
+    // filters causes car-window red/salmon reflection artifacts and up to
+    // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
+    // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
+        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
+    } else if setting.eq_ignore_ascii_case("reflections") {
+        ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
+    } else {
+        ("", &[])
+    };
+    let mut patched = 0usize;
+    for list in lists {
+        for p in *list {
+            // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+            match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => patched += 1,
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+            }
+        }
+    }
+    if patched > 0 {
+        println!("dlss           {why}: patched {patched} title denoiser site(s)");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -404,26 +586,22 @@ struct LoaderLock {
 
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
-        struct Release<'a>(&'a LoaderLock);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
-                owner.1 -= 1;
-                if owner.1 == 0 {
-                    owner.0 = None;
-                    self.0.free.notify_one();
-                }
-            }
-        }
         let me = std::thread::current().id();
+        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut owner = lock();
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let _release = Release(self);
-        f()
+        let result = f();
+        let mut owner = lock();
+        owner.1 -= 1;
+        if owner.1 == 0 {
+            owner.0 = None;
+            self.free.notify_one();
+        }
+        result
     }
 }

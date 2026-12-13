@@ -4,6 +4,25 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
+## Features & Improvements (v1.0.0)
+
+- **Multi-Threaded GPU Pipeline, Async Compute & Thin Deferred Command Lists (VODKA v0.7.0+ Port):**
+  - **Parallel deferred command lists (`list/thin.rs`, `LARP_DEFER_LISTS` on by default, `auto` adaptive mode):** Game render threads record lightweight argument streams while background layer threads translate them into D3D12 command lists in parallel across high-thread-count CPUs.
+  - **Split early submission (`host/sendprep.rs`, `LARP_SEND_AS_PREPARED` on by default) & submit-ahead (`submitahead.rs`, auto-enabled on >=8T CPUs):** Splits large command batches at dependency-closed boundaries and offloads submission/fences onto `larp-submit-ahead` so CPU prep and GPU execution overlap.
+  - **True Async `COMPUTE` queue (`queues.rs`, `barriers.rs`, `LARP_ASYNC_COMPUTE` on by default):** Routes console compute queues to a real `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue with compute-safe enhanced barrier sanitization.
+  - **GPU compute texture detiling (`detile_gpu.rs`), async texture paging (`residency.rs`), off-thread resource retirement (`host/sweepfree.rs`), bounded upload refill (`refill.rs`), DirectStorage zlib inflate cache (`dstorage/inflate_cache.rs`), and warm pipeline manifests (`pipeline/manifest.rs`, `make/prebind.rs`).**
+  - **Rewritten structured `-O3` cascaded shadow shader (`191ecaed66eea3b1.compute.hlsl`, 389 KB -> 87 KB), vectorized `trace_shadow_rays.hlsli`, full-res Ultra reflection LDS expansion (`by_hash/code.rs`, `lds_bytes.rs`), Radeon sunlight & compiler safeguards (`branch_on_plain_conditions`, `compiler_guard.rs`, `d3d12ma/seh_guard.c`), `larp-ultrawide`, HDR, XeSS/XeFG, DLSS Ray Reconstruction, and Reflex 2 Frame Warp.**
+- **Kelvaroq-Inspired Custom Performance Algorithms:**
+  - **Dedicated off-thread command-allocator recycler (`allocators.rs`, `LARP_ASYNC_ALLOC_RESET` on by default):** Offloads `ID3D12CommandAllocator::Reset()` onto `larp-alloc-recycle` (`BELOW_NORMAL` priority) so allocator resets never stall recording or submission threads.
+  - **Adaptive Hybrid Memory Auto-Promotion (`LARP_HYBRID_MEM`, default auto):** Automatically enables zero-copy ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` direct writes (`LARP_HEAP_DIRECT` & `LARP_OBJECT_DIRECT`) on native Windows discrete GPUs with ReBAR and >=16 GiB VRAM while safely staying on the copy-queue path under Wine/Linux and on smaller/non-ReBAR cards.
+  - **Pressure-only high-VRAM mip retention (`mips.rs`):** Expands the kept streamed-texture cache to 1–2 GiB on >=16 GiB GPUs when not under VRAM pressure (preventing 1% low eviction/re-upload hitches) while retaining immediate pressure-driven eviction near budget.
+  - **Background driver thread deprioritization (`host.rs`, `LARP_DRIVER_BG_LOW` on by default on >=12T Windows):** Lowers `"D3D Background Thread"` priority to `BELOW_NORMAL` so background driver shader recompilation never preempts render P-cores.
+  - **NVIDIA 10 GB DXCache profile cap (`nvprofile.rs`):** Configures `0x0019BB68` (10 GB) alongside the 1 GiB shader heap (`0x001ABC0F`), skipped cleanly on Wine and non-NVIDIA GPUs.
+  - **Profile-Guided Optimization (PGO) & `x86-64-v3` cross-builds (`linux/build.sh --pgo-gen` / `--pgo-use=<profdata>`).**
+- **Cross-Platform Windows & Linux (Wine/Proton/vkd3d-Proton) Reliability:**
+  - **Automatic DXIL loop structurization (`larp-shader/src/emit/bitcode/loops.rs`) & `single_return` under Wine:** Auto-enabled under Wine/Proton (`LARP_LOOP_SHAPE=0` to disable) to prevent `vkd3d-proton` `dxil-spirv` crashes on multi-latch/multi-exit loops, hashed into the shader cache key.
+  - **Full Linux runner & setup scripts (`linux/build.sh`, `linux/setup.sh`, `linux/run.sh`)** and Opus `clang-cl` cross-build fix, while preserving Infinite's Per-Monitor DPI Awareness v2 (`main.rs`) and live `View::Placed` descriptor protection (`descriptor.rs`).
+
 ## Features & Improvements (v0.9.1)
 
 - **Zero-GS Rectangle Vertex Shader Replacement Support (`draw.rs`, `indirect.rs`, `pipeline/host.rs`, `shader_replace.rs`):**

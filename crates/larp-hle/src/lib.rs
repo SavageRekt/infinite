@@ -11,13 +11,19 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod mouselook;
+pub mod native_actions;
+pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+// Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
+// default endpoint refuses it, which otherwise leaves the game silent.
+pub mod spatial_fallback;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -27,8 +33,11 @@ pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
+pub use larp_gpu::rr;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
+pub use larp_gpu::xess;
+pub use larp_gpu::xefg;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
@@ -51,6 +60,8 @@ pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
+pub use larp_gpu::fence::wait_on_address;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};

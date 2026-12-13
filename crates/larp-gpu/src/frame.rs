@@ -230,6 +230,7 @@ pub(crate) extern "system" fn wait(
     }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT

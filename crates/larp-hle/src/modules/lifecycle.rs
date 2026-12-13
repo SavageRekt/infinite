@@ -7,10 +7,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -57,15 +56,8 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
     routines().retain(|&(id, ..)| id != registration);
 }
 
-/// Process-local map of each hooked window's original procedure (replaces
-/// `SetPropW`/`GetPropW`, which fail with `ERROR_NOT_ENOUGH_MEMORY` and hang
-/// frame 1 when the Windows session global atom table is full, #2322).
-static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Initial caption for top-level title windows (replaces the title's internal
-/// codename before the FPS ticker takes over).
-const INFINITE_WINDOW_TITLE: PCWSTR = w!("Infinite");
+/// The window procedure a title window had before ours.
+const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -82,11 +74,10 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    let title = if parent.is_null() { INFINITE_WINDOW_TITLE } else { name };
-    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
+    // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
@@ -115,10 +106,6 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    if parent.is_null() && !hwnd.is_null() {
-        // SAFETY: top-level window we just created.
-        unsafe { wm::SetWindowTextW(hwnd, INFINITE_WINDOW_TITLE) };
-    }
     hook(hwnd);
     hwnd
 }
@@ -167,16 +154,12 @@ fn hook(hwnd: HWND) {
         return;
     }
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored in our process-local map before ours can run.
+    // stored before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        TITLE_PROCS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(hwnd as usize, title);
+        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    larp_gpu::apply_dark_titlebar_raw(hwnd);
 }
 
 extern "system" fn window_proc(
@@ -185,9 +168,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    if larp_gpu::closes_game_window(hwnd, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -211,21 +197,28 @@ extern "system" fn window_proc(
         return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
-    let title = {
-        let mut map = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
-        if message == wm::WM_NCDESTROY {
-            map.remove(&(hwnd as usize))
-        } else {
-            map.get(&(hwnd as usize)).copied()
-        }
-    };
     unsafe {
-        let Some(title) = title.filter(|&p| p != 0) else {
-            return wm::DefWindowProcW(hwnd, message, wparam, lparam);
-        };
-        let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
+        let title = wm::GetPropW(hwnd, TITLE_PROC);
+        if message == wm::WM_NCDESTROY {
+            wm::RemovePropW(hwnd, TITLE_PROC);
+        }
+        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// The window the picture is shown in is gone (`larp_gpu::on_window_gone`:
+/// destroyed under the swap chain): the title ends as on a close, with no
+/// `std::process::exit`, whose DLL teardown would run under the frame
+/// generation threads.
+pub(crate) fn window_gone() {
+    end_title("window gone", Box::new(|| {}));
+}
+
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -244,6 +237,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();
@@ -322,6 +318,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Release stiff DualSense triggers and stop pad rumble before ending.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -341,5 +339,69 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+// Adapted from rinsrevenge's #385. The real shutdown path terminates
+// the process, so only exercise it in a separately filtered test binary.
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
+
+    #[test]
+    fn lost_window_suspends_once_and_has_a_deadline() {
+        let test = concat!(module_path!(), "::lost_window_suspends_once_and_has_a_deadline")
+            .split_once("::")
+            .unwrap()
+            .1;
+        if std::env::args().any(|arg| arg == test)
+            && let Ok(mode) = std::env::var(CHILD)
+        {
+            extern "system" fn suspend(_: u8, _: *mut c_void) {
+                eprintln!("entered suspend");
+                if std::env::var(CHILD).as_deref() == Ok("stall") {
+                    std::thread::sleep(SUSPEND_DEADLINE * 10);
+                }
+                eprintln!("returned from suspend");
+            }
+            assert!(matches!(mode.as_str(), "quick" | "stall"));
+            let mut id = 0;
+            assert_eq!(RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id), 0);
+            window_gone();
+            window_gone();
+            std::thread::sleep(SUSPEND_DEADLINE * 4);
+            panic!("shutdown missed the deadline");
+        }
+
+        for mode in ["quick", "stall"] {
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > SUSPEND_DEADLINE * 6 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("window loss hung in {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{mode}: {result:?}");
+            if mode == "stall" {
+                assert!(start.elapsed() >= SUSPEND_DEADLINE, "shutdown cut short the suspend period");
+            }
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
+            assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
+        }
     }
 }

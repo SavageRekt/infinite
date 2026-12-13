@@ -59,17 +59,35 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// Whether the fed heap is requested in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Honors explicit `LARP_HEAP_DIRECT=0/1`;
+/// when unset, Adaptive Hybrid Memory (`LARP_HYBRID_MEM`, default auto)
+/// automatically enables it on native Windows ReBAR GPUs with >=16 GiB VRAM
+/// while staying safely off under Wine/Linux or smaller/non-ReBAR GPUs.
 pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_HEAP_DIRECT") {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+            if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
+                return Some(true);
+            }
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+                return Some(false);
+            }
+        }
+        if let Ok(v) = std::env::var("LARP_HYBRID_MEM") {
+            let v = v.trim();
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+                return Some(false);
+            }
+            if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
+                return Some(true);
+            }
+        }
+        None
+    });
+    asked.unwrap_or_else(crate::host::hybrid_direct_eligible)
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires

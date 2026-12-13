@@ -24,7 +24,10 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+mod parachute_guard;
 mod detour;
+pub mod ps5_rumble;
+pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
 mod after;
@@ -41,7 +44,9 @@ mod windows;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    report_unhandled_crashes,
 };
+pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -56,7 +61,8 @@ pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

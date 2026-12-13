@@ -302,11 +302,6 @@ fn background_ecores_mask() -> Option<usize> {
     }
 }
 
-/// Number of fast logical processors when hybrid placement is active (`None` on uniform CPUs).
-pub fn fast_core_count() -> Option<usize> {
-    bound_to().map(|m| m.count_ones() as usize)
-}
-
 /// Number of background E-cores available for offload (0 when disabled or non-hybrid).
 pub(crate) fn background_ecores_count() -> usize {
     background_ecores_mask().map_or(0, |m| m.count_ones() as usize)

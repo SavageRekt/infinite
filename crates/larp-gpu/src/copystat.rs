@@ -401,8 +401,8 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// An allocator with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only). The `larp`
+/// An allocator with every block counted in [`OWN`] (two atomic additions
+/// per allocation and per release: diagnostics builds only). The `larp`
 /// binary makes it its global allocator around mimalloc; a library never
 /// does, so the binary alone picks what stands behind it.
 pub struct Counting<A>(pub A);
