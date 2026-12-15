@@ -26,6 +26,17 @@ struct Fields {
     border: [f32; 4],
 }
 
+fn anisotropy_floor() -> u32 {
+    static FLOOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_ANISOTROPY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(1)
+    })
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
@@ -55,7 +66,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                self.anisotropy.max(anisotropy_floor()).clamp(1, 16)
             } else {
                 1
             },

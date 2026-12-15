@@ -55,28 +55,11 @@ fn opted_value(v: &str) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether an explicit switch value disables the feature (`0`, `off`, `false`, `no`).
-fn disabled_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-}
-
-/// Whether submit-ahead is active: automatically enabled on CPUs with >=8
-/// logical threads (when `LARP_GPU_TIMING` is off) so `ExecuteCommandLists`
-/// returns immediately once host lists are detached. Override with
-/// `LARP_SUBMIT_AHEAD=0`/`off` or `1`/`on`.
+/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let wanted = match std::env::var("LARP_SUBMIT_AHEAD").ok() {
-            Some(v) if opted_value(&v) => true,
-            Some(v) if disabled_value(&v) => false,
-            _ => std::thread::available_parallelism().map_or(false, |n| n.get() >= 8),
-        };
-        if !wanted {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {

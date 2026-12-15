@@ -27,21 +27,10 @@
 use super::opt::map_operands;
 use super::{Module, Op, Term, V, for_each_operand, pred, successors};
 
-/// Whether the pass runs (`LARP_LOOP_SHAPE=1`, or automatically under Wine
-/// when `single_return()` is active unless explicitly turned off with `0`/`off`).
-pub fn is_active() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        std::env::var("LARP_LOOP_SHAPE").ok().map(|v| {
-            let v = v.trim();
-            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
-    });
-    asked.unwrap_or_else(crate::emit::single_return)
-}
-
+/// Whether the pass runs (`LARP_LOOP_SHAPE=1`).
 fn on() -> bool {
-    is_active()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LOOP_SHAPE").is_ok_and(|v| v.trim() == "1"))
 }
 
 const NONE: usize = usize::MAX;

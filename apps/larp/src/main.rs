@@ -7,6 +7,7 @@ mod agility;
 mod census;
 mod copyback;
 mod first_person_fov;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -16,6 +17,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod subrender_order;
 mod translate;
 mod weather;
 
@@ -88,6 +90,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay a private descriptor table trace on the CPU with the title closed.
+    #[cfg(feature = "replay")]
+    ReplayTables {
+        /// Complete .vkt captured with LARP_TABLE_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for the verification report and timing samples.
+        #[arg(long)]
+        out: PathBuf,
+        /// Even number of four-slot control blocks, from 2 through 64.
+        #[arg(long, default_value_t = 12)]
+        iterations: u32,
+        /// Number of worker threads across independent recorded lanes.
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+    },
+    /// Replay one private HDR sharpening capture without starting the title.
+    #[cfg(feature = "replay")]
+    Replay {
+        /// A complete .vkr captured with LARP_REPLAY_CAPTURE.
+        capture: PathBuf,
+        /// New directory for raw samples, metadata and HLSL.
+        #[arg(long)]
+        out: PathBuf,
+        /// Trusted local compute DXIL. Defaults to the tiled version of the same shader.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Even number of ABBA/BAAB blocks in each of A/A and A/B.
+        #[arg(long, default_value_t = 24)]
+        blocks: u32,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -276,11 +308,21 @@ fn main() -> Result<()> {
     ))]
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.0.0 build");
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.1.0 build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(feature = "replay")]
+        Command::ReplayTables { capture, out, iterations, workers } => {
+            larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
+                .map_err(anyhow::Error::msg)
+        }
+        #[cfg(feature = "replay")]
+        Command::Replay { capture, out, candidate, blocks } => {
+            larp_gpu::sharpen::replay::run(&capture, &out, candidate.as_deref(), blocks)
+                .map_err(anyhow::Error::msg)
+        }
         Command::Inspect {
             file,
             imports,

@@ -100,21 +100,15 @@ fn main() {
                 .define("OPUS_X86_MAY_HAVE_AVX2", None);
         }
     };
-    // SSE4.1: real MSVC cl.exe compiles the intrinsics with no flag (they run only where the processor has them,
-    // by the run-time check); clang/clang-cl/gcc need `-msse4.1`, on those files only.
+    // MSVC accepts these intrinsics directly. clang-cl (including cargo-xwin)
+    // needs the same per-file target feature as clang, even on an MSVC target.
     if !sse41.is_empty() {
-        let compiler = cc::Build::new().get_compiler();
-        if msvc && !compiler.is_like_clang() && !compiler.is_like_clang_cl() {
+        let mut b = cc::Build::new();
+        setup(&mut b);
+        if msvc && !b.get_compiler().is_like_clang_cl() {
             common.extend(sse41);
         } else {
-            let mut b = cc::Build::new();
-            setup(&mut b);
-            if compiler.is_like_clang_cl() {
-                b.flag("/clang:-msse4.1");
-            } else {
-                b.flag("-msse4.1");
-            }
-            b.files(&sse41).compile("larp_opus_sse41");
+            b.flag("-msse4.1").files(&sse41).compile("larp_opus_sse41");
         }
     }
     if !avx2.is_empty() {

@@ -28,6 +28,7 @@ for tool in rustup cargo cargo-xwin clang-cl llvm-lib lld-link "${DXC:-dxc}"; do
         exit 1
     fi
 done
+# A compiler on PATH can still fail to load on an older distribution.
 export DXC
 DXC=$(realpath -- "$(type -P "${DXC:-dxc}")")
 if ! "$DXC" --version >/dev/null; then

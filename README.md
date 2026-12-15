@@ -4,6 +4,19 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
+## Features & Improvements (v1.1.0)
+
+- **Fixed Recurring 1–2 s GPU Relay Stalls & 3.8 s `thin_wait_ms` Tail Hitches:**
+  - Reverted experimental v1.0.0 auto-defaults (`LARP_SUBMIT_AHEAD`, `LARP_HEAP_DIRECT`/`LARP_OBJECT_DIRECT`, `LARP_ASYNC_ALLOC_RESET`, `LARP_DRIVER_BG_LOW`, and oversized 2 GiB `mips::kept_limit`) back to safe opt-in **OFF** defaults (matching VODKA v0.7.3 & SHADDER v10.0).
+- **Synced Full VODKA v0.7.1–v0.7.3 Core Engine Overhaul:**
+  - **Promoted Direct Shader Bindings + RTX 40 Dark 16×16 Tile Hotfix:** Pooled `Bind` VRAM + promoted sidecars (`.cbvs`/`.srvs`/`.tsrvs`/`.tuavs`, +13–15% heavy-scene FPS) with targeted NVIDIA `lean = true` guard on `2f03a2df10503cef` and `9991e29feaa26e3e`.
+  - **CPU Scheduling & `thin_wait_ms` Pacing (`#2091`):** `PriorityMode::Demand` translator inheritance, `WORKER_QUANTUM=1` early-priority/largest-first dispatch, `back_list()` off queue lock, and core-aware subrender defaults.
+  - **GPU Detile Scratch Pool (`#1310`) & 2× Faster BCPack (`fast-bcpack 0.2.0`):** 16 MiB scratch arenas (covers 4096×4096 BC7 mips), arena re-pinning livelock fix, DirectStorage overflow workers, batched 16 MiB writes, `RwLock` background mip compaction, off-thread `larp-heap-release`, SMT audio stability (`#416`), single-wave divergent-barrier GPU-hang fix, RT geometry lifetime/sync fixes, `VODKA_SCOPED_BARRIERS=1`, `VODKA_BATCH_DETILE=1`, `LARP_ADAPTIVE_MIP_LIMITS=1`, and **All-RTX DLSS 5 Neural Rendering** (RTX 50 signed NGX + RTX 20/30/40 SHA-256-pinned openNR).
+- **SHADDER v10.0 & Port-Gellhorn v0.13.1 Verified Improvements:**
+  - Longest-first recording-task scheduling (`subrender_order.rs`, `LARP_RECORD_ORDER`), sunlit/backlit strand-hair tile shadow fix (`hair.rs`, `LARP_HAIR_TILE_SHADOWS`), AVX2+FMA spatial audio convolution (`dsp.rs`), `>= 4 MiB` ZLIB early-swap (`dstorage.rs`), `FlushInstructionCache` hook thunk fix (`callhook.rs`), `tbuffer_*_format_d16_*` unpacking (`lower.rs`), `KEPT = 32` shadow cache, `LARP_ANISOTROPY` floor, low-VRAM `<9 GiB`/`<6.5 GiB` protections, `codegen-units = 1` + fat LTO.
+  - **Port-Gellhorn:** 4-tier WDDM residency priorities (`LARP_RESIDENCY_PRIORITY`), AMD world-entry RT holdback (`LARP_RT_HOLD_FRAMES`, default 60 on AMD / 0 on NVIDIA), and offline achievements persistence (`achievements.txt`).
+- **Preserved Infinite Custom Fixes:** Per-Monitor DPI Awareness v2, `View::Placed` `PLACED_LIVE_FRAMES = 1800` live descriptor eviction guard, `7c649c422f6208e4.pixel` retired, NVIDIA 10 GB DXCache profile cap (`0x0019BB68`), odd windowed DLAA tile snap (`2560x1412`), `LARP_DLSS_REACTIVE` opt-out, single-flight shader cache coalescing, and PGO `x86-64-v3` cross-builds.
+
 ## Features & Improvements (v1.0.0)
 
 - **Multi-Threaded GPU Pipeline, Async Compute & Thin Deferred Command Lists (VODKA v0.7.0+ Port):**

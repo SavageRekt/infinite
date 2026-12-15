@@ -53,13 +53,13 @@ const FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
 const SET_SETTING: u32 = 0x577D_D202;
 const GET_SETTING: u32 = 0x73BF_8338;
 
-/// The setting and the bit of its value that is set (1 GiB shader heap).
+/// The setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
-/// NVIDIA Driver Shader Cache Max Size (in MB; 10 GB = 10240 MB) so the driver
-/// does not map an unbounded 16+ GB DXCache file into RAM on startup.
-const SHADER_CACHE_SIZE_SETTING: u32 = 0x0019_BB68;
-const SHADER_CACHE_10GB_MB: u32 = 10240;
+/// NVIDIA Shader Cache Size (`OGL_SHADER_DISK_CACHE_MAX_SIZE`): 10 GiB (in MiB)
+/// prevents the default 4 GiB DXCache from evicting translated PSOs mid-session.
+const SHADER_CACHE_MAX_SIZE: u32 = 0x0019_BB68;
+const SHADER_CACHE_10GB_MIB: u32 = 10_240;
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -325,28 +325,22 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session, the profile and the setting.
         ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
     }
+    // Also raise the per-profile DXCache cap to 10 GiB when unset or below 10 GiB.
+    let mut cache_setting = zeroed::<Setting>();
+    cache_setting.version = crate::reflex::version::<Setting>();
+    let cache_status = unsafe { (api.get_setting)(session.handle, profile, SHADER_CACHE_MAX_SIZE, &mut *cache_setting) };
+    let cache_before = match cache_status {
+        0 if cache_setting.kind == 0 => cache_setting.current.dword,
+        _ => 0,
+    };
     let mut cache_changed = false;
-    {
-        let mut cache_setting = zeroed::<Setting>();
-        cache_setting.version = crate::reflex::version::<Setting>();
-        let cstatus =
-            unsafe { (api.get_setting)(session.handle, profile, SHADER_CACHE_SIZE_SETTING, &mut *cache_setting) };
-        let needs_cache_cap = match cstatus {
-            // Only apply 10 GB cap if unset or unlimited (0xFFFFFFFF) or larger than 10 GB.
-            SETTING_NOT_FOUND => true,
-            0 if cache_setting.kind == 0 => {
-                cache_setting.current.dword == 0 || cache_setting.current.dword > SHADER_CACHE_10GB_MB
-            }
-            _ => false,
-        };
-        if needs_cache_cap {
-            let mut cs = zeroed::<Setting>();
-            cs.version = crate::reflex::version::<Setting>();
-            cs.id = SHADER_CACHE_SIZE_SETTING;
-            cs.current.dword = SHADER_CACHE_10GB_MB;
-            if unsafe { (api.set_setting)(session.handle, profile, &mut *cs) } == 0 {
-                cache_changed = true;
-            }
+    if cache_before != u32::MAX && cache_before < SHADER_CACHE_10GB_MIB {
+        let mut cs = zeroed::<Setting>();
+        cs.version = crate::reflex::version::<Setting>();
+        cs.id = SHADER_CACHE_MAX_SIZE;
+        cs.current.dword = SHADER_CACHE_10GB_MIB;
+        if unsafe { (api.set_setting)(session.handle, profile, &mut *cs) } == 0 {
+            cache_changed = true;
         }
     }
     if added || now != before || cache_changed {
@@ -372,6 +366,11 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    // GPU unit tests can create a real host. Keep the test executable out
+    // of the driver's settings database (hodenbaer #1496, 15fe5a33).
+    if cfg!(test) {
+        return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
+    }
     if crate::host::on_wine() {
         return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
     }
@@ -384,6 +383,11 @@ pub fn ensure() -> Outcome {
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
+}
+
+#[test]
+fn gpu_tests_leave_the_driver_profile_alone() {
+    assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
 }
 
 /// Before the host device is made: the setting is in this program's driver

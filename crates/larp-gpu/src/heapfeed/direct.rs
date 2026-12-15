@@ -59,35 +59,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Whether the fed heap is requested in CPU-mapped card memory
-/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Honors explicit `LARP_HEAP_DIRECT=0/1`;
-/// when unset, Adaptive Hybrid Memory (`LARP_HYBRID_MEM`, default auto)
-/// automatically enables it on native Windows ReBAR GPUs with >=16 GiB VRAM
-/// while staying safely off under Wine/Linux or smaller/non-ReBAR GPUs.
+/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
+/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
+/// upload heaps fall back to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        if let Ok(v) = std::env::var("LARP_HEAP_DIRECT") {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
             let v = v.trim();
-            if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
-                return Some(true);
-            }
-            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
-                return Some(false);
-            }
-        }
-        if let Ok(v) = std::env::var("LARP_HYBRID_MEM") {
-            let v = v.trim();
-            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
-                return Some(false);
-            }
-            if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
-                return Some(true);
-            }
-        }
-        None
-    });
-    asked.unwrap_or_else(crate::host::hybrid_direct_eligible)
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -402,6 +384,22 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
+        let at = SPAN - 6;
+        let mut len = 5u64;
+        marks.queued(at, at + len as usize);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        assert_eq!((offset, len), (Some(4), 7));
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
+        marks.sent([(at as u64, len)].into_iter(), 5);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {

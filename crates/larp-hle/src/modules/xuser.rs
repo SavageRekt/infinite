@@ -219,18 +219,25 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    tracing::debug!(url, "token and signature: offline");
+    // Port Gellhorn: capture offline achievement progress updates into achievements.txt
+    // beside settings.ini without changing the token response to the title.
+    if crate::achievements::is_update(&text(method).unwrap_or_default(), &url)
+        && !body.is_null()
+        && (1..=crate::achievements::MOST_BODY).contains(&body_size)
+    {
+        // SAFETY: title hands a body of `body_size` bytes valid for this call.
+        crate::achievements::noted(unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) });
+    }
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

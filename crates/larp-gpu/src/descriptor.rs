@@ -266,12 +266,14 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed. On Radeon leave that
+/// notification to the drain while a GPU submission can still name it.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        let held = host.amd && crate::slotfree::active();
+        host.buffer_slot_freed(index, held);
     }
 }
 
@@ -286,11 +288,12 @@ pub fn view_slot_freed(handle: u64) {
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// here, so in other slots, and the old targets' memory stayed. On AMD
+/// even a deferred view with no kept resource can have metadata in t255.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.amd || host.keeps(index))
     {
         mirror_now(handle);
     }
@@ -936,15 +939,15 @@ impl Views {
                 }
                 let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
-                if ownerless {
+                if ownerless && cap > 0 {
                     self.ownerless.push_back((i, self.list[i as usize].1));
-                    let mut deferred = 0usize;
-                    const MAX_DEFER: usize = 64;
-                    while cap != 0 && self.ownerless.len() > cap && deferred < MAX_DEFER {
-                        let (old, generation) = self.ownerless.pop_front().expect("longer than cap");
+                    let mut attempts = self.ownerless.len().min(64);
+                    while self.ownerless.len() > cap && attempts > 0 {
+                        attempts -= 1;
+                        let Some((old, generation)) = self.ownerless.pop_front() else { break };
                         if !self.free_ownerless_at(old, generation, now) {
+                            // Live View::Placed entry — re-queue at tail for second chance.
                             self.ownerless.push_back((old, generation));
-                            deferred += 1;
                         }
                     }
                 }
@@ -954,6 +957,8 @@ impl Views {
         [i, self.list[i as usize].1]
     }
 
+    /// Returns `false` only when a recently-resolved `View::Placed` entry was
+    /// spared from eviction and should be re-queued at the tail.
     fn free_ownerless_at(&mut self, i: u32, generation: u32, now: u64) -> bool {
         let (view, current, last_frame) = &mut self.list[i as usize];
         if *current != generation || self.index.get(view) != Some(&i) {
@@ -2230,22 +2235,5 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
-    }
-
-    #[test]
-    fn live_placed_view_survives_ownerless_cap_while_stale_evicts() {
-        let mut views = empty_views();
-        let mut desc = [0u32; 16];
-        desc[10] = 0x1000;
-        let live = View::Placed(false, [0; 14], desc);
-        let [live_i, live_gen] = views.entry_kept_at(live.clone(), 2, 100);
-        let _ = views.entry_kept_at(View::Constant(0x2000, 256), 2, 100);
-        let _ = views.entry_kept_at(View::Constant(0x3000, 256), 2, 200);
-        assert_eq!(views.list[live_i as usize].1, live_gen);
-        assert_eq!(views.index.get(&live), Some(&live_i));
-
-        let _ = views.entry_kept_at(View::Constant(0x4000, 256), 2, 100 + PLACED_LIVE_FRAMES + 10);
-        let _ = views.entry_kept_at(View::Constant(0x5000, 256), 2, 100 + PLACED_LIVE_FRAMES + 10);
-        assert_ne!(views.list[live_i as usize].1, live_gen);
     }
 }

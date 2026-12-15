@@ -21,12 +21,11 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -113,62 +112,9 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// `LARP_ASYNC_ALLOC_RESET` (default ON): offloads `ID3D12CommandAllocator::Reset()`
-/// onto a dedicated background recycler thread (`larp-alloc-recycle`) so resetting
-/// allocators never stalls submission, landing, or recording threads.
-fn async_reset_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_ASYNC_ALLOC_RESET")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "OFF" | "FALSE"))
-    })
-}
-
-struct Recycler {
-    queue: Mutex<VecDeque<Arc<Pooled>>>,
-    wake: Condvar,
-}
-
-fn recycler() -> &'static Recycler {
-    static RECYCLER: OnceLock<Recycler> = OnceLock::new();
-    RECYCLER.get_or_init(|| {
-        let r = Recycler {
-            queue: Mutex::new(VecDeque::with_capacity(32)),
-            wake: Condvar::new(),
-        };
-        let _ = std::thread::Builder::new()
-            .name("larp-alloc-recycle".into())
-            .spawn(|| {
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    // SAFETY: sets this dedicated recycler thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                }
-                let r = recycler();
-                let mut batch: Vec<Arc<Pooled>> = Vec::with_capacity(16);
-                loop {
-                    {
-                        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = r.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        batch.extend(q.drain(..));
-                    }
-                    for pooled in batch.drain(..) {
-                        reset_and_return(pooled);
-                    }
-                }
-            });
-        r
-    })
-}
-
-/// Performs the D3D12 allocator reset and pushes it back into [`FREE`].
-fn reset_and_return(pooled: Arc<Pooled>) {
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -177,23 +123,6 @@ fn reset_and_return(pooled: Arc<Pooled>) {
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
-}
-
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
-    if async_reset_enabled() {
-        let r = recycler();
-        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = q.is_empty();
-        q.push_back(pooled);
-        drop(q);
-        if was_empty {
-            r.wake.notify_one();
-        }
-    } else {
-        reset_and_return(pooled);
-    }
 }
 
 /// A thread's allocators for the frame, by kind.
