@@ -4,6 +4,16 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
+## Features & Improvements (v1.2.0)
+
+- **Synced Full VODKA v0.7.4 & v0.7.5 Core Overhaul (Zero Shader Cache Rebuild):**
+  - **Falling Rain Particles Fix & Opt-in Rain Fix (`LARP_RAIN_FIX`, live F10 toggle):** Scoped Enhanced Buffer Barriers for `card_srv_padded()`/`card_constants_at()` + shape-10 raw-SRV handling + 16-slot `MappedCache` eliminating `VirtualQuery` Windows VAD lock contention.
+  - **Dynamic LPT Scheduler + 4-Way Lighting Split + Phase 11 Split + RT P78 Boost (`LARP_SUBRENDER_LPT`):** Byte-verified retail 1.0.2.1 scheduler with CET-safe stubs, drain guards, and 4,096-slot `track_cell` (cleanly replaces the older `subrender_order.rs`).
+  - **CPU, GPU, RT/BVH, Streaming & Audio Performance:** Lock-free `List::state` + direct `thin::translate()`, 16-shard `LIST_COUNTERS`, `PromotedStageCache`, yielding `read_record` spin budget (`128`/`64`), lock-free `HostHeap` bitsets, `replay.rs` dirty fast-path, lock-free `titleviews` seqlock + `SectionIndex`, release `safecopy::Step` elision, sharded `heaps::POOLS`, single-pass RT `heap_structures` + 4-entry live cache + batched `publish_builds` + BVH TLS scratch, 3-level 64 KiB `PageBits` radix table (`watch.rs`), Stream Pager `WarmPool` + off-lock `VirtualFree`, DirectStorage fast-driving starvation fix + per-queue `Batch` mutex + 64/96 MiB staging floor + zero-staging plain reads + 16-shard index, 8C/16T audio stability (`(logical / 4).clamp(1, 4)` Opus scaling + `<= 16T` guardrails), bit-exact AVX2 XMA FFT/overlap-add, lock-free XApu/XMA audio slots, 32-shard `xmem`, and EcoQoS disable with independent `IGNORE_TIMER_RESOLUTION` fallback.
+  - **Reflex 2 Frame Warp Upgrade & DLSS 5:** Build 21 adaptive controller/mouse predictor, DLSS-G pairing, live F10 toggle & reach (`1.0°–4.0°`, `LARP_FRAME_WARP` / `LARP_FRAME_WARP_MAX_DEG`, fixed 74-column F10 status fit), DLSS 5 **25%** scale preset + workstation RTX support.
+  - **Controls & Beer-by-Foxhound Hardening:** Weightlifting vs safe-drilling KBM fix, NPC dialogue prompts, Alt+Enter DXGI fullscreen recovery, 5K2K indirect final-gather `SPLIT = 6`, controller `View + Menu` F10 chord, 30s process/system RAM & commit telemetry in `cardmem`, deterministic `prepare-shaders` skip breakdown, and `linux/run.sh` FSR path parity.
+- **Preserved All Infinite Customizations:** 6 GB `<6500 MiB` 70% placement cap, `PLACED_LIVE_FRAMES = 1800` live descriptor guard, `exact_dlaa` odd-window snap, WDDM residency priorities, `SMALL_CARD_FLOOR` + `floor_62` pager protection, AMD `held()` RT guard & 256 MiB small-VRAM pool, `hair.rs`, `achievements.rs`, Per-Monitor DPI v2, `KEPT = 32` shadow cache, and `LARP_*` env overrides.
+
 ## Features & Improvements (v1.1.0)
 
 - **Fixed Recurring 1–2 s GPU Relay Stalls & 3.8 s `thin_wait_ms` Tail Hitches:**

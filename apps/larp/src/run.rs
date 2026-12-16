@@ -277,12 +277,9 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
-    // Check recording-task order code BEFORE `subrender::recording_threads` patches it.
-    crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    // Includes VODKA v0.7.4 Dynamic LPT scheduler, 4-way Lighting split, Phase 11 split, and RT P78 boost.
     crate::subrender::recording_threads(&hash, image.base());
-    // SAFETY: image is mapped and no title code runs yet.
-    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -320,6 +317,7 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     let img_size = larp_hle::runtime::image_size(image.base());
     crate::hair::install(image.base(), img_size);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

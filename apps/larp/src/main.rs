@@ -14,10 +14,10 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rain;
 mod run;
 mod shader;
 mod subrender;
-mod subrender_order;
 mod translate;
 mod weather;
 
@@ -308,7 +308,7 @@ fn main() -> Result<()> {
     ))]
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.1.0 build");
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.2.0 build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
