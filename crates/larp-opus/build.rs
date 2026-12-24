@@ -75,6 +75,10 @@ fn main() {
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_AVX2"));
         avx2.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"));
     }
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    if release && x86 {
+        add_decoder_dispatch(&mut common, &mut avx2);
+    }
     let setup = |b: &mut cc::Build| {
         b.include(root.join("include"))
             .include(&root)
@@ -86,9 +90,14 @@ fn main() {
             .define("USE_ALLOCA", None)
             .define("HAVE_LRINTF", None)
             .define("HAVE_LRINT", None)
-            .define("ENABLE_HARDENING", None)
             .warnings(false)
             .opt_level(2);
+        if !release {
+            b.define("ENABLE_HARDENING", None);
+        }
+        if release && x86 && msvc && b.get_compiler().is_like_clang_cl() {
+            b.flag("/clang:-fno-math-errno");
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)
@@ -116,12 +125,99 @@ fn main() {
         setup(&mut b);
         if msvc {
             b.flag("/arch:AVX2");
+            if release && b.get_compiler().is_like_clang_cl() {
+                b.flag("/clang:-ffp-contract=off");
+            } else if release {
+                b.flag("/fp:precise");
+            }
         } else {
             b.flag("-mavx2").flag("-mfma").flag("-mavx");
+            if release {
+                b.flag("-ffp-contract=off");
+            }
         }
         b.files(&avx2).compile("larp_opus_avx2");
     }
     let mut b = cc::Build::new();
     setup(&mut b);
     b.files(&common).compile("larp_opus");
+}
+
+/// Generates distinct-symbol AVX2 inverse-MDCT dispatch units in OUT_DIR and
+/// adds an OSXSAVE + XCR0 safety guard around libopus's x86 CPU probe so YMM
+/// state support is verified before selecting arch 4 (AVX2 + FMA).
+fn add_decoder_dispatch(common: &mut Vec<PathBuf>, avx2: &mut Vec<PathBuf>) {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let dispatch = out.join("mdct_dispatch.c");
+    std::fs::write(
+        &dispatch,
+        r#"
+#define clt_mdct_backward_c larp_mdct_base
+#include "celt/mdct.c"
+#undef clt_mdct_backward_c
+#define ARGS const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_scalar *out, \
+             const opus_val16 *window, int overlap, int shift, int stride, int arch
+void larp_mdct_avx2(ARGS);
+void clt_mdct_backward_c(ARGS) {
+    if (arch == 4)
+        larp_mdct_avx2(l, in, out, window, overlap, shift, stride, arch);
+    else
+        larp_mdct_base(l, in, out, window, overlap, shift, stride, arch);
+}
+"#,
+    )
+    .unwrap();
+    common.retain(|src| !src.ends_with("celt/mdct.c"));
+    common.push(dispatch);
+
+    let transform = out.join("mdct_avx2.c");
+    std::fs::write(
+        &transform,
+        r#"
+#define clt_mdct_backward_c larp_mdct_avx2
+#define clt_mdct_forward_c larp_mdct_forward_avx2
+#define opus_fft_impl larp_fft_impl_avx2
+#define opus_fft_c larp_fft_avx2
+#define opus_ifft_c larp_ifft_avx2
+#include "celt/kiss_fft.c"
+#include "celt/mdct.c"
+"#,
+    )
+    .unwrap();
+    avx2.push(transform);
+
+    let probe = out.join("cpu_probe.c");
+    std::fs::write(
+        &probe,
+        r#"
+#define opus_select_arch larp_cpu_arch
+#include "celt/x86/x86cpu.c"
+#undef opus_select_arch
+#if defined(_MSC_VER)
+#include <intrin.h>
+static int larp_os_supports_avx(void) {
+    int regs[4];
+    __cpuid(regs, 1);
+    return (regs[2] & (1 << 27)) && ((_xgetbv(0) & 6) == 6);
+}
+#else
+static int larp_os_supports_avx(void) {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    if (!(ecx & (1u << 27))) return 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (eax & 6u) == 6u;
+}
+#endif
+int opus_select_arch(void) {
+    int arch = larp_cpu_arch();
+    if (arch == 4 && !larp_os_supports_avx())
+        return 3;
+    return arch;
+}
+"#,
+    )
+    .unwrap();
+    common.retain(|src| !src.ends_with("celt/x86/x86cpu.c"));
+    common.push(probe);
 }

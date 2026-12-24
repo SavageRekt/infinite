@@ -773,12 +773,23 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("map_is").c.extend(f32b(1.0 / s));
 }
 
-/// Fresh executable memory within rel32 reach above the game image.
+/// Addresses `alloc_near` tries: nearest first above the game image, then below
+/// (Windows can map the image near the top of user address space).
+fn near_addresses(base: usize, size: usize, bytes: usize) -> impl Iterator<Item = usize> {
+    const GRANULE: usize = 0x10000;
+    let above = (base + size).next_multiple_of(GRANULE);
+    let below = base - base % GRANULE;
+    let room = bytes.next_multiple_of(GRANULE);
+    (0..0x4000)
+        .map(move |i| above + i * GRANULE)
+        .chain((0..0x4000).map_while(move |i| below.checked_sub(room + i * GRANULE).filter(|&a| a >= GRANULE)))
+}
+
+/// Fresh executable memory within rel32 reach of the game image.
 fn alloc_near(base: usize, read: Read, bytes: usize) -> Option<usize> {
     let pe = u32::from_le_bytes(read(0x3c, 4)?.try_into().ok()?) as usize;
     let size = u32::from_le_bytes(read(pe + 0x50, 4)?.try_into().ok()?) as usize;
-    let start = (base + size + 0xffff) & !0xffff;
-    (0..0x4000).map(|i| start + i * 0x10000).find_map(|a| {
+    near_addresses(base, size, bytes).find_map(|a| {
         let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x40) }; // commit|reserve, rwx
         (!p.is_null()).then_some(p as usize)
     })
@@ -1105,7 +1116,7 @@ pub fn memory_patcher(o: Options) {
             // peek(), not a raw read: a plain read here crashed (0xc0000005) on Dar***.
             if m.state == 0x1000 && m.base == m.alloc && m.base != own && m.size >= 0x1000 && peek(m.base, 2).is_some_and(|b| b == b"MZ") {
                 let base = m.base;
-                let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base + rva, n) };
+                let read = |rva: usize, n: usize| -> Option<Vec<u8>> { peek(base.wrapping_add(rva), n) };
                 let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else { addr = m.base + m.size.max(0x1000); continue };
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
@@ -1121,14 +1132,15 @@ pub fn memory_patcher(o: Options) {
                     hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
                     if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
-                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                // Memory below the image gets a negative RVA, held wrapped.
+                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // VODKA (`hosted`) grows the page pool itself.
                 if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
-                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
+                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
                 // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
                 let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
                 let mut extra = memory_only(&o, hud_at, pages_at);
@@ -1150,11 +1162,11 @@ pub fn memory_patcher(o: Options) {
                     }
                     tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
                     for (at, _, new) in &list {
-                        let mut old = 0u32;
+                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
                         unsafe {
-                            VirtualProtect((base + at) as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), (base + at) as *mut u8, new.len());
-                            VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
+                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
+                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
+                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
                         }
                     }
                     GATE.finish();

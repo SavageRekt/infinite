@@ -291,6 +291,13 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    struct LogShutdown;
+    impl Drop for LogShutdown {
+        fn drop(&mut self) {
+            larp_core::logging::shutdown();
+        }
+    }
+    let _log_shutdown = LogShutdown;
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -308,7 +315,7 @@ fn main() -> Result<()> {
     ))]
     std::hint::black_box("VODKA-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.2.0 build");
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "Infinite v1.3.0 build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -386,7 +393,11 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Nvprofile => {
+            let code = larp_hle::nvprofile::command();
+            larp_core::logging::shutdown();
+            std::process::exit(code);
+        }
     }
 }
 

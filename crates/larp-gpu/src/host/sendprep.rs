@@ -173,6 +173,9 @@ struct Summary {
     writes: Vec<(usize, usize, usize)>,
     /// Title memory its buffer copies write (from, to).
     title_writes: Vec<(usize, usize)>,
+    /// Wrote a readback object (`d.readbacks`), so keep the call whole behind
+    /// its UAV barrier and trailing copy-back.
+    readback_write: bool,
 }
 
 /// Resource keys only, collected across all title lists in the call.
@@ -194,6 +197,7 @@ fn summary(
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
+        s.readback_write |= !d.readbacks.is_empty();
         s.weight += 1;
         for step in &d.copies {
             s.weight += 1;
@@ -375,8 +379,9 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
+    let has_readback_write = sums.iter().any(|s| s.readback_write);
     let cuts = cut_bounds_with(&sums, parts(), threshold, || {
-        crate::copyback::buffers::will_copy(&textures)
+        has_readback_write || crate::copyback::buffers::will_copy(&textures)
     });
     Plan { cuts, hosts: counts, summaries: sums }
 }

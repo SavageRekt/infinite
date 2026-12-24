@@ -631,7 +631,10 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
-        if path.is_file() && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired) {
+        if path.is_file()
+            && !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+            && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired)
+        {
             paths.push(path);
         }
     }

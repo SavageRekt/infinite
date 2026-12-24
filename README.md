@@ -4,6 +4,22 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by any game developer or publisher.
 
+## Features & Improvements (v1.3.0)
+
+- **Selective VODKA v0.7.6–v0.7.7 Upgrades (Zero Shader Cache Rebuild — No Forced VSH5 Migration):**
+  - **Bounded Non-Blocking Async Logger (`crates/larp-core/src/logging.rs`, `apps/larp/src/main.rs`):** Dedicated background `larp-log` writer with a bounded 1,024-line channel, batch flushing, drop counting, RAII shutdown guard, and allocation-free `wait_drained_lockfree()` for crash handlers (`LARP_SYNC_LOG=1` to revert). Keeps stderr/file I/O completely off frame-submission threads.
+  - **Zero-`vzeroupper` SSE2/AVX2 `safecopy` (`crates/larp-gpu/src/safecopy.rs`):** Replaces `rep movsb` / scalar tails with bounded SSE2 loads/stores (zero AVX state transition penalty) and overlapping vector tail reads, keeping the VEH fault backstop intact.
+  - **Uninitialized `libdeflate` Output Path (`crates/larp-deflate/src/lib.rs`):** Adds `Decompressor::zlib_uninit` using `MaybeUninit<u8>` so large streaming inflate buffers avoid redundant zero-filling prior to verified writes.
+  - **Release `libopus` AVX2 Inverse-MDCT Dispatch & `OSXSAVE`/`XCR0` Safety Guard (`crates/larp-opus/build.rs`):** Builds distinct-symbol AVX2 inverse-MDCT dispatch units in release mode while preserving `cargo-xwin` `clang-cl` SSE4.1 cross-build compatibility, and fixes upstream libopus 1.5.2's `opus_select_arch()` omitting `OSXSAVE`/`XCR0` checks.
+  - **XMA Quant-Step Extension Boundary Fix (`crates/larp-formats/src/xma.rs`, `#1020`):** Fixes `b.pos + 5 <= b.end` boundary handling and prevents reusing the initial 6-bit step / double-counting `31` on truncated extensions.
+  - **Hashed 4,096-Stripe Renderopt Locks (`crates/larp-gpu/src/renderopt.rs`):** Fibonacci-hashed `stripe_at()` eliminates power-of-two descriptor stride lock aliasing across all 4,096 cache-aligned locks.
+  - **Cross-Vendor Sun-Tile Compute Guard (`crates/larp-gpu/src/pipeline/host.rs`, `#2571`):** Extends the unpromoted binding guard on `2f03a2df10503cef` and `9991e29feaa26e3e` across all GPU vendors (NVIDIA, AMD, Intel).
+  - **Runtime-Only Pipeline Manifest Classification (`crates/larp-gpu/src/pipeline/manifest.rs`):** Marks `LARP_VIEW_STRIPES`, `LARP_SYNC_LOG`, `LARP_AUDIO_CORES`, `LARP_COPY_SLAB_REUSE`, and `LARP_BATCH_DETILE`/`VODKA_BATCH_DETILE` as runtime-only so toggling them never invalidates cached PSO manifests.
+  - **High-ASLR Ultrawide Stub Allocation (`crates/larp-ultrawide/src/patches.rs`, `#2830`):** Searches executable stub memory below the game image as well as above with wrapped negative RVAs (`hud_at` / `pages_at`) and filters out address 0.
+  - **Readback-Object Split Veto (`crates/larp-gpu/src/host/sendprep.rs`, VODKA v0.9.2 readback safety):** Tracks buffer readback writes (`!d.readbacks.is_empty()`) inside `summary()` and vetoes `LARP_SEND_AS_PREPARED` splitting on those calls so shader writes, the UAV barrier, and the trailing copy-back stay atomic in one submission.
+  - **Clean `shader-replace/` Scanning (`crates/larp-gpu/src/shader_replace.rs`):** Ignores `.hlsl` source files in `shader-replace/` to eliminate startup `WARN` spam.
+- **Preserved All Infinite Customizations:** Zero forced shader rebuild (stays compatible with existing cache), 6 GB `<6500 MiB` 70% placement cap, `PLACED_LIVE_FRAMES = 1800` live descriptor guard, `exact_dlaa` odd-window snap, WDDM residency priorities, `SMALL_CARD_FLOOR` + `floor_62` pager protection, AMD `held()` RT guard & 256 MiB small-VRAM pool, `hair.rs`, `achievements.rs`, Per-Monitor DPI v2, `KEPT = 32` shadow cache, and Infinite Launcher-styled F10 menu.
+
 ## Features & Improvements (v1.2.0)
 
 - **Synced Full VODKA v0.7.4 & v0.7.5 Core Overhaul (Zero Shader Cache Rebuild):**
